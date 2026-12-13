@@ -7,6 +7,8 @@
 [![page](https://img.shields.io/badge/project-page-0d9488)](https://passionate11.github.io/ec2-bench-project-page/)
 [![arXiv](https://img.shields.io/badge/arXiv-2610.17816-b31b1b)](https://arxiv.org/abs/2610.17816)
 [![dataset](https://img.shields.io/badge/%F0%9F%A4%97%20dataset-EC2--Bench-ffbf00)](https://huggingface.co/datasets/chengpingan/EC2-Bench)
+[![space](https://img.shields.io/badge/%F0%9F%A4%97%20space-Edge--Cloud%20Routing-2563eb)](https://huggingface.co/spaces/chengpingan/edge-cloud-agent-routing)
+[![protocol](https://img.shields.io/badge/evaluation-protocol-4f46e5)](https://passionate11.github.io/ec2-bench-protocol/)
 [![license](https://img.shields.io/badge/license-MIT-e8b500)](LICENSE)
 
 > 128 executable task definitions · task-level privacy notes · 4 collaboration strategies · Task Performance · Resource Usage · Privacy Exposure
@@ -16,6 +18,20 @@
 </div>
 
 ---
+
+<details>
+<summary>🇨🇳 中文速览（长程端云协同 Agent 性能、成本与隐私暴露基准 EC²-Bench）</summary>
+
+- **定位与分工**：不同于单轮 Prompt 路由（如 RouteLLM / FrugalGPT），**EC²-Bench（EC2-Bench）**面向**多步长程 Agent 执行轨迹内的交错端云协同**，在真实 OpenClaw 工作区环境中对比外部路由（Query Routing / Per-step Routing）与端侧主导（Delegation / Cloud Advisory）4 类策略，联合评测**任务完成度、资源成本与隐私暴露**（[arXiv:2610.17816](https://arxiv.org/abs/2610.17816)）。
+- **基准规模与评测口径**：包含 **128 项**可执行数字工作区任务（6 大类，每配置每题重复 3 次），其中 **100 项**带有细粒度敏感信息标注（共 **3,385 项**隐私单元）。暴露率衡量标注敏感单元在轨迹中进入云端的比例（而非数据被滥用的概率）；云端费用按论文价表估算，与端侧算力（PFLOPs）分列汇报。
+- **核心量化对照（论文表 2，云端 = GLM-5.3）**：
+  - **纯云 GLM-5.3**：平均完成度 `82.70`（Pass³ `71.88%`），云端账单 `$56.42`，隐私暴露率 `87.01%`。
+  - **Qwen3.5-9B + GLM-5.3 Advisory**：平均完成度 `60.46`（Pass³ `26.56%`），云端账单 `$8.73`，端侧另消耗 `332.43 PFLOPs`，隐私暴露率 `45.46%`。
+  - **更低云账单不等于更低暴露（同 9B 组）**：Query Routing 切换至 Per-step Routing 后，云端账单由 `$9.33` 降至 `$6.07`，但隐私暴露率由 `12.59%` 升至 `27.52%`（端侧算力 `162.88 → 29.96 PFLOPs`）。
+  - **端侧能力提升后的分化**：强端侧下各策略完成度差距收敛至 `3.67` 分（Qwen3.7-Plus），但隐私暴露率仍相差 `66.23` 个百分点，且最优协同范式由外部路由向端侧主导云顾问迁移。
+- **直达入口**：[项目主页](https://passionate11.github.io/ec2-bench-project-page/) · [评测协议](https://passionate11.github.io/ec2-bench-protocol/) · [HF 数据集](https://huggingface.co/datasets/chengpingan/EC2-Bench) · [交互式 HF Space](https://huggingface.co/spaces/chengpingan/edge-cloud-agent-routing)
+
+</details>
 
 **EC²-Bench** (EC2-Bench; **E**dge–**C**loud **C**ollaborative Agent Benchmark) is a benchmark for **edge–cloud collaboration in long-horizon LLM agent execution**. Edge-side models keep data local and cost little but are weak at demanding planning and tool use. Cloud-hosted frontier models are far more capable, but they are expensive and see everything they are sent. Prior edge–cloud systems coordinate the two **once per query**. In long-horizon agent execution, cloud participation is instead **interleaved throughout the trajectory**. That creates trajectory-level effects: each cloud call shapes later steps, accumulates cost, and decides how much workspace information leaves the device.
 
