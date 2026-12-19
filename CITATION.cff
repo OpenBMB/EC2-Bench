@@ -2,6 +2,8 @@ cff-version: 1.2.0
 message: "If you use EC2-Bench, please cite the paper below."
 title: "EC2-Bench: Edge-Cloud Collaboration Benchmark for Long-Horizon LLM Agents"
 type: software
+version: "1.0.0"
+date-released: "2026-12-19"
 repository-code: "https://github.com/OpenBMB/EC2-Bench"
 url: "https://passionate11.github.io/ec2-bench-project-page/"
 license: MIT
