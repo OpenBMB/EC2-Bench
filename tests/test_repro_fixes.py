@@ -132,6 +132,26 @@ def test_scripts_run_skills_fallback_and_defaults(tmp_path: Path) -> None:
     assert r_bad.returncode != 0
     assert "--backend simple" in r_bad.stderr
 
+    # EDGE_MODEL / CLOUD_MODEL env vars are honored when CLI flags are omitted.
+    env_models = {
+        **os.environ,
+        "EDGE_BASE_URL": "http://localhost:11434/v1",
+        "EDGE_MODEL": "qwen3:8b",
+        "CLOUD_BASE_URL": "https://openrouter.ai/api/v1",
+        "CLOUD_MODEL": "z-ai/glm-5.3",
+    }
+    r_env = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "run.py"), "advisory", "--backend", "simple", "--runtime", "local", "--dry-run"],
+        cwd=ROOT,
+        env=env_models,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert r_env.returncode == 0, r_env.stderr
+    assert "--edge-model edge/qwen3:8b" in r_env.stdout
+    assert "--cloud-model cloud/z-ai/glm-5.3" in r_env.stdout
+
 
 def test_load_models_config_lazy_empty_key_and_env_direct(monkeypatch: pytest.MonkeyPatch) -> None:
     models_example = ROOT / "configs" / "models.example.json"

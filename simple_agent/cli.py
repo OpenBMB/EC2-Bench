@@ -145,12 +145,14 @@ def main(argv: list[str] | None = None) -> int:
         task_id = args.task_id or parsed["task_id"]
         if timeout_seconds is None:
             timeout_seconds = float(parsed["timeout_seconds"])
-        if args.skills is None and parsed["skills"]:
-            skill_names = parsed["skills"]
+        if args.skills is None:
+            skill_names = list(parsed["skills"])
     else:
         prompt = args.prompt
         if timeout_seconds is None:
             timeout_seconds = 360.0
+        if args.skills is None and args.skills_dir is None:
+            skill_names = []
 
     if args.skills is not None:
         skill_names = [s.strip() for s in args.skills.split(",") if s.strip()]

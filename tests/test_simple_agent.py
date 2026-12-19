@@ -455,6 +455,9 @@ def test_cli_and_run_batch_and_scripts_run_mock(tmp_path: Path) -> None:
     assert cli_summary["cloud_calls"] >= 1
     assert (cli_out / "chat.jsonl").is_file()
     assert (cli_out / "cloud_assistant_audit.jsonl").is_file()
+    # Task 28 declares no skills; unrelated repo skills must NOT bloat the advisor audit prompt.
+    audit_text = (cli_out / "cloud_assistant_audit.jsonl").read_text(encoding="utf-8")
+    assert "<available_skills>" not in audit_text
 
     # 2. `eval/run_batch.py --backend simple --runtime local --mock`
     rb_out = tmp_path / "rb_out"

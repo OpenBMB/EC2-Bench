@@ -1603,6 +1603,9 @@ def run_single_task_simple_e2b(task: dict, model: str, thinking: str | None=None
             cli_parts += ['--query-router-table', '/tmp/_qr_table.json']
         elif mode == 'query-router':
             cli_parts += ['--query-router-table', '/opt/ec2_simple_agent/configs/query_router_routes.json']
+        for env_name in ('GLIMPSE_ENTROPY_THRESHOLD', 'GLIMPSE_TOP_K'):
+            if os.environ.get(env_name):
+                cli_parts.insert(0, f'{env_name}={shlex.quote(os.environ[env_name])}')
         start_time = time.perf_counter()
         (out, err, _rc) = e2b.run_command(sbx, ' '.join(cli_parts), timeout=int(timeout_seconds) + 60)
         elapsed_time = time.perf_counter() - start_time

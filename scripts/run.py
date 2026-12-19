@@ -15,6 +15,17 @@ def resolve_skills_dir(data_root: Path, repo_root: Path=ROOT) -> Path:
         return skills_dir
     return repo_root / 'skills'
 
+def _resolve_model_ref(cli_val: str | None, env_var: str, provider: str, default_ref: str, *, has_custom_models_config: bool) -> str:
+    """Resolve model reference: explicit CLI flag > env var > documented default."""
+    if cli_val:
+        return cli_val
+    env_val = (os.environ.get(env_var) or '').strip()
+    if env_val:
+        if not has_custom_models_config and not env_val.startswith(f'{provider}/'):
+            return f'{provider}/{env_val}'
+        return env_val
+    return default_ref
+
 def main():
     from dotenv import load_dotenv
     load_dotenv(ROOT / '.env')
@@ -26,8 +37,8 @@ def main():
     p.add_argument('--query-router-table', type=Path)
     p.add_argument('--backend', choices=['openclaw', 'simple'], default='openclaw')
     p.add_argument('--runtime', choices=['docker', 'e2b', 'local'], default='docker')
-    p.add_argument('--edge-model', default='edge/Qwen/Qwen3.5-9B')
-    p.add_argument('--cloud-model', default='cloud/GLM-5.3')
+    p.add_argument('--edge-model', default=None, help='Edge model ref (defaults to EDGE_MODEL env var or edge/Qwen/Qwen3.5-9B)')
+    p.add_argument('--cloud-model', default=None, help='Cloud model ref (defaults to CLOUD_MODEL env var or cloud/GLM-5.3)')
     p.add_argument('--models-config', type=Path, default=None)
     p.add_argument('--warmup-seconds', type=float, default=0.0)
     p.add_argument('--repeat', type=int, default=3)
@@ -45,6 +56,9 @@ def main():
     if a.mock and a.backend != 'simple':
         p.error('--mock requires --backend simple')
     s = strategies[a.strategy]
+    has_custom_cfg = a.models_config is not None
+    edge_model = _resolve_model_ref(a.edge_model, 'EDGE_MODEL', 'edge', 'edge/Qwen/Qwen3.5-9B', has_custom_models_config=has_custom_cfg)
+    cloud_model = _resolve_model_ref(a.cloud_model, 'CLOUD_MODEL', 'cloud', 'cloud/GLM-5.3', has_custom_models_config=has_custom_cfg)
     models_cfg = a.models_config
     if models_cfg is None and (not a.mock) and (not os.environ.get('EDGE_BASE_URL') and not os.environ.get('CLOUD_BASE_URL')):
         models_cfg = ROOT / 'configs/models.example.json'
@@ -52,9 +66,9 @@ def main():
     if models_cfg is not None:
         cmd += ['--models-config', str(models_cfg.resolve())]
     if a.strategy != 'cloud-only':
-        cmd += ['--edge-model', a.edge_model]
+        cmd += ['--edge-model', edge_model]
     if a.strategy != 'local-only':
-        cmd += ['--cloud-model', a.cloud_model]
+        cmd += ['--cloud-model', cloud_model]
     table = a.query_router_table or os.environ.get('QUERY_ROUTER_TABLE') or ROOT / 'configs/query_router_routes.json'
     if a.strategy == 'query-routing' and table:
         cmd += ['--query-router-table', str(Path(table).expanduser().resolve())]
@@ -89,7 +103,7 @@ def main():
         if not env.get('GLIMPSE_ENTROPY_THRESHOLD'):
             if env.get('GLIMPSE_TOP_K', top_k) != top_k:
                 p.error('Set GLIMPSE_ENTROPY_THRESHOLD when overriding GLIMPSE_TOP_K')
-            threshold = routing['entropy_thresholds'].get(a.edge_model.rsplit('/', 1)[-1])
+            threshold = routing['entropy_thresholds'].get(edge_model.rsplit('/', 1)[-1])
             if threshold is None:
                 if a.mock:
                     threshold = 2.0043
