@@ -41,7 +41,77 @@
 
 EC²-Bench provides **128 digital-workspace task definitions** with inline evaluation checks and task-level privacy notes, together with a unified [OpenClaw](https://openclaw.ai/) execution and evaluation environment. It scores every run on three axes at once: **task performance**, **resource usage**, and **privacy exposure**. We use it to study four representative collaboration strategies across edge models of increasing capability.
 
-[Inspect the 128-task index](https://huggingface.co/datasets/chengpingan/EC2-Bench/viewer/default/test) · [Try one spreadsheet task](#quick-start) · [Compare against the paper results](#leaderboard) · [Cite the paper](#citation)
+[⚡ 30-Second Quick Start (No OpenClaw)](#quick-start) · [Inspect the 128-task index](https://huggingface.co/datasets/chengpingan/EC2-Bench/viewer/default/test) · [Compare against the paper results](#leaderboard) · [Full OpenClaw Setup](#path-b-paper-exact-openclaw-runner) · [Cite the paper](#citation)
+
+---
+
+<a id="quick-start"></a>
+## ⚡ Quick Start — Two Ways to Run EC²-Bench
+
+| Path | Dependencies | Best For | Command / Entry Point |
+| :--- | :--- | :--- | :--- |
+| **Path A — Simple Agent Loop (No OpenClaw)** *(Fastest · 30s)* | Pure Python (`simple_agent/`) or slim `Dockerfile.simple` | Instant mock smoke test, local Ollama/vLLM/SGLang/OpenAI prototyping, custom routers | `--backend simple` or `ec2-simple-agent` |
+| **Path B — Paper-Exact OpenClaw Runner** *(Default)* | Docker + OpenClaw (`runtime/Dockerfile`) | Exact paper reproduction (Tables 2 &amp; 11) | `--backend openclaw` ([full guide below](#path-b-paper-exact-openclaw-runner)) |
+
+Both backends implement **all 6 EC²-Bench collaboration strategies** and emit the exact same `chat.jsonl`, `cloud_assistant_audit.jsonl`, and `router_usage.json` schemas consumed by EC²-Bench graders and privacy auditing.
+
+### Path A — No OpenClaw (30-Second Pure-Python `simple_agent/` Loop)
+
+#### Path A1 — One-Click Colab (Zero Local Setup)
+
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/OpenBMB/EC2-Bench/blob/main/notebooks/EC2_Bench_Pareto_Quickstart.ipynb)
+
+Explore the 128-task mix, paper Table 2 Pareto frontiers, and a live 6-mode `simple_agent` demo on Free Colab without installing Docker or OpenClaw.
+
+#### Path A2 — 30-Second Zero-Cost Local Smoke Test (No Docker, No OpenClaw, No API Key)
+
+```bash
+git clone https://github.com/OpenBMB/EC2-Bench.git && cd EC2-Bench
+pip install -e ".[eval]"
+python scripts/run.py delegation --backend simple --runtime local --mock \
+  --task-filter '^EC2Bench_task_28_' --repeat 1
+```
+
+Or run a single task with **zero third-party Python dependencies** (pure Python stdlib after `pip install -e .`):
+
+```bash
+ec2-simple-agent --task-file tasks/EC2Bench/EC2Bench_task_28_spreadsheet_summary.md \
+  --mode delegation --workspace ./tmp_ws --output-dir ./tmp_out --mock
+```
+
+#### Path A3 — Live Edge/Cloud Run with Any OpenAI-Compatible Endpoint (Ollama / vLLM / SGLang / OpenAI)
+
+```bash
+# 3-line single-task advisory run (no --data-root or JSON config edits needed):
+EDGE_BASE_URL=http://localhost:11434/v1 EDGE_MODEL=qwen3:8b \
+CLOUD_BASE_URL=https://api.openai.com/v1 CLOUD_MODEL=gpt-4o CLOUD_API_KEY="sk-..." \
+python -m simple_agent.cli --task-file tasks/EC2Bench/EC2Bench_task_28_spreadsheet_summary.md \
+  --mode advisory --workspace ./tmp_ws --output-dir ./tmp_out
+```
+
+Or run through the batch harness once task workspaces are downloaded into `./ec2bench-data`:
+
+```bash
+EDGE_BASE_URL=http://localhost:11434/v1 EDGE_MODEL=qwen3:8b \
+CLOUD_BASE_URL=https://api.openai.com/v1 CLOUD_MODEL=gpt-4o CLOUD_API_KEY="sk-..." \
+python scripts/run.py advisory --backend simple --runtime local \
+  --data-root ./ec2bench-data --task-filter '^EC2Bench_task_28_' --repeat 1 --skip-preflight
+```
+
+#### Path A4 — Lightweight Pure-Python Docker (No Node.js / OpenClaw, ~10× Smaller Image)
+
+```bash
+docker build -f runtime/Dockerfile.simple -t ec2-bench-simple:latest .
+DOCKER_IMAGE=ec2-bench-simple:latest python scripts/run.py advisory \
+  --backend simple --runtime docker --data-root ./ec2bench-data \
+  --task-filter '^EC2Bench_task_28_' --repeat 1
+```
+
+### Path B — Paper-Exact OpenClaw Runner (`--backend openclaw`, default)
+
+To match the paper's OpenClaw execution environment verbatim (Docker + Node.js/OpenClaw + `runtime/Dockerfile`), see the full [OpenClaw Runner Setup &amp; Strategy Reference](#path-b-paper-exact-openclaw-runner) below.
+
+---
 
 ### Key Findings
 
@@ -174,43 +244,10 @@ Edge = **Qwen3.5-2B / 9B / 27B** and **Qwen3.7-Plus** (27B and Plus serve as pro
 
 ---
 
-## Quick Start
+<a id="path-b-paper-exact-openclaw-runner"></a>
+## Path B: Paper-Exact OpenClaw Runner &amp; Strategy Reference
 
-Use the [Hugging Face task index](https://huggingface.co/datasets/chengpingan/EC2-Bench/viewer/default/test) or the [interactive Colab notebook](https://colab.research.google.com/github/OpenBMB/EC2-Bench/blob/main/notebooks/EC2_Bench_Pareto_Quickstart.ipynb) to explore the 128-task mix, Pareto frontiers, and a live 6-mode demo without installing Docker or OpenClaw. The [leaderboard](#leaderboard) contains the reported results from Tables 2 and 11 of [arXiv v2](https://arxiv.org/abs/2610.17816v2).
-
-### Quick Start Without OpenClaw (Simple Agent Loop)
-
-Prefer to prototype, debug, or run local **Ollama / vLLM / SGLang / OpenAI** models without installing Node.js or OpenClaw? Use the built-in pure-Python **`simple_agent`** backend (`--backend simple`). It implements **all 6 EC²-Bench collaboration strategies** natively in Python and emits the exact `chat.jsonl`, `cloud_assistant_audit.jsonl`, and `router_usage.json` schemas consumed by EC²-Bench graders and privacy auditing.
-
-**1. Zero-cost offline smoke check (no Docker, no OpenClaw, no API key):**
-
-```bash
-python -m simple_agent.cli \
-  --task-file tasks/EC2Bench/EC2Bench_task_28_spreadsheet_summary.md \
-  --mode agentic-advisor --workspace ./tmp_ws --output-dir ./tmp_out --mock
-```
-
-**2. Run directly against local Ollama / vLLM / SGLang (no JSON config edits needed):**
-
-```bash
-export EDGE_BASE_URL=http://localhost:11434/v1
-export EDGE_MODEL=qwen3:8b
-python scripts/run.py local-only --backend simple --runtime local \
-  --data-root ./ec2bench-data --task-filter '^EC2Bench_task_28_' --repeat 1 --skip-preflight
-```
-
-**3. Collaborative mode (local edge + hosted cloud API) or slim pure-Python Docker grading:**
-
-```bash
-export CLOUD_BASE_URL=https://openrouter.ai/api/v1
-export CLOUD_API_KEY="sk-or-..."
-export CLOUD_MODEL="z-ai/glm-5.3"
-docker build -f runtime/Dockerfile.simple -t ec2-bench-simple:latest .
-DOCKER_IMAGE=ec2-bench-simple:latest python scripts/run.py advisory --backend simple --runtime docker \
-  --data-root ./ec2bench-data --task-filter '^EC2Bench_task_28_' --repeat 1
-```
-
-> Both `simple` and `openclaw` backends share the exact same evaluation pipeline, task verifiers, and resource/privacy accounting. Use the default `--backend openclaw` to match the paper's OpenClaw runtime verbatim.
+Use the [Hugging Face task index](https://huggingface.co/datasets/chengpingan/EC2-Bench/viewer/default/test) or the [interactive Colab notebook](https://colab.research.google.com/github/OpenBMB/EC2-Bench/blob/main/notebooks/EC2_Bench_Pareto_Quickstart.ipynb) to explore the 128-task mix and Pareto frontiers, or start with [Path A (`--backend simple`, zero OpenClaw)](#quick-start) above. The [leaderboard](#leaderboard) contains the reported results from Tables 2 and 11 of [arXiv v2](https://arxiv.org/abs/2610.17816v2).
 
 ### Check one task (Full OpenClaw Runtime)
 
