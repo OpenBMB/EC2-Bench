@@ -7,6 +7,9 @@
 [![page](https://img.shields.io/badge/project-page-0d9488)](https://passionate11.github.io/ec2-bench-project-page/)
 [![arXiv](https://img.shields.io/badge/arXiv-2610.17816-b31b1b)](https://arxiv.org/abs/2610.17816)
 [![dataset](https://img.shields.io/badge/%F0%9F%A4%97%20dataset-EC2--Bench-ffbf00)](https://huggingface.co/datasets/chengpingan/EC2-Bench)
+[![zenodo](https://img.shields.io/badge/Zenodo-10.5281%2Fzenodo.25407564-1682d4)](https://doi.org/10.5281/zenodo.25407564)
+[![modelscope](https://img.shields.io/badge/ModelScope-EC2--Bench-624aff)](https://modelscope.cn/datasets/pingan1112321/EC2-Bench)
+[![kaggle](https://img.shields.io/badge/Kaggle-EC2--Bench-20beff)](https://www.kaggle.com/datasets/burkina/ec2-bench-edge-cloud-agents)
 [![space](https://img.shields.io/badge/%F0%9F%A4%97%20space-Edge--Cloud%20Routing-2563eb)](https://huggingface.co/spaces/chengpingan/edge-cloud-agent-routing)
 [![protocol](https://img.shields.io/badge/evaluation-protocol-4f46e5)](https://passionate11.github.io/ec2-bench-protocol/)
 [![license](https://img.shields.io/badge/license-MIT-e8b500)](LICENSE)
@@ -29,7 +32,7 @@
   - **Qwen3.5-9B + GLM-5.3 Advisory**：平均完成度 `60.46`（Pass³ `26.56%`），云端账单 `$8.73`，端侧另消耗 `332.43 PFLOPs`，隐私暴露率 `45.46%`。
   - **更低云账单不等于更低暴露（同 9B 组）**：Query Routing 切换至 Per-step Routing 后，云端账单由 `$9.33` 降至 `$6.07`，但隐私暴露率由 `12.59%` 升至 `27.52%`（端侧算力 `162.88 → 29.96 PFLOPs`）。
   - **端侧能力提升后的分化**：强端侧下各策略完成度差距收敛至 `3.67` 分（Qwen3.7-Plus），但隐私暴露率仍相差 `66.23` 个百分点，且最优协同范式由外部路由向端侧主导云顾问迁移。
-- **直达入口**：[项目主页](https://passionate11.github.io/ec2-bench-project-page/) · [评测协议](https://passionate11.github.io/ec2-bench-protocol/) · [HF 数据集](https://huggingface.co/datasets/chengpingan/EC2-Bench) · [交互式 HF Space](https://huggingface.co/spaces/chengpingan/edge-cloud-agent-routing)
+- **直达入口**：[项目主页](https://passionate11.github.io/ec2-bench-project-page/) · [评测协议](https://passionate11.github.io/ec2-bench-protocol/) · [HF 数据集](https://huggingface.co/datasets/chengpingan/EC2-Bench) · [Zenodo DOI](https://doi.org/10.5281/zenodo.25407564) · [ModelScope 镜像](https://modelscope.cn/datasets/pingan1112321/EC2-Bench) · [Kaggle 数据集](https://www.kaggle.com/datasets/burkina/ec2-bench-edge-cloud-agents) · [交互式 HF Space](https://huggingface.co/spaces/chengpingan/edge-cloud-agent-routing)
 
 </details>
 
