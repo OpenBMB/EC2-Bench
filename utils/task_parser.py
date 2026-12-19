@@ -44,7 +44,11 @@ def parse_task_md(task_file: Path) -> dict:
     workspace_path = strip_codeblock(raw_workspace)
     if not workspace_path:
         raise ValueError(f'Missing ## Workspace Path in task.md: {task_file}')
-    skills_path = os.environ.get('ACEBENCH_SKILLS_PATH', str(DATA_ROOT / 'skills'))
+    data_root = Path(os.environ.get('EC2_DATA_ROOT', str(DATA_ROOT))).expanduser().resolve()
+    skills_path = os.environ.get('ACEBENCH_SKILLS_PATH', '')
+    if not skills_path:
+        data_skills = data_root / 'skills'
+        skills_path = str(data_skills if data_skills.is_dir() else ROOT_DIR / 'skills')
     automated_checks = strip_codeblock(sections.get('Automated Checks', ''))
     env = strip_codeblock(sections.get('Env', ''))
     skills = strip_codeblock(sections.get('Skills', ''))
@@ -53,7 +57,7 @@ def parse_task_md(task_file: Path) -> dict:
     timeout_seconds = int(metadata.get('timeout_seconds', 120))
     wp = Path(workspace_path)
     if not wp.is_absolute():
-        wp = (DATA_ROOT / wp).resolve()
+        wp = (data_root / wp).resolve()
     workspace_path = str(wp)
     sp = Path(skills_path)
     if not sp.is_absolute():

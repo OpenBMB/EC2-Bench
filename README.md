@@ -11,6 +11,7 @@
 [![modelscope](https://img.shields.io/badge/ModelScope-EC2--Bench-624aff)](https://modelscope.cn/datasets/pingan1112321/EC2-Bench)
 [![kaggle](https://img.shields.io/badge/Kaggle-EC2--Bench-20beff)](https://www.kaggle.com/datasets/burkina/ec2-bench-edge-cloud-agents)
 [![space](https://img.shields.io/badge/%F0%9F%A4%97%20space-Edge--Cloud%20Routing-2563eb)](https://huggingface.co/spaces/chengpingan/edge-cloud-agent-routing)
+[![colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/OpenBMB/EC2-Bench/blob/main/notebooks/EC2_Bench_Pareto_Quickstart.ipynb)
 [![protocol](https://img.shields.io/badge/evaluation-protocol-4f46e5)](https://passionate11.github.io/ec2-bench-protocol/)
 [![license](https://img.shields.io/badge/license-MIT-e8b500)](LICENSE)
 
@@ -175,11 +176,45 @@ Edge = **Qwen3.5-2B / 9B / 27B** and **Qwen3.7-Plus** (27B and Plus serve as pro
 
 ## Quick Start
 
-Use the [Hugging Face task index](https://huggingface.co/datasets/chengpingan/EC2-Bench/viewer/default/test) to browse the task mix and annotations without running models. The [leaderboard](#leaderboard) contains the reported results from Tables 2 and 11 of [arXiv v2](https://arxiv.org/abs/2610.17816v2).
+Use the [Hugging Face task index](https://huggingface.co/datasets/chengpingan/EC2-Bench/viewer/default/test) or the [interactive Colab notebook](https://colab.research.google.com/github/OpenBMB/EC2-Bench/blob/main/notebooks/EC2_Bench_Pareto_Quickstart.ipynb) to explore the 128-task mix, Pareto frontiers, and a live 6-mode demo without installing Docker or OpenClaw. The [leaderboard](#leaderboard) contains the reported results from Tables 2 and 11 of [arXiv v2](https://arxiv.org/abs/2610.17816v2).
 
-### Check one task
+### Quick Start Without OpenClaw (Simple Agent Loop)
 
-The example below selects a single spreadsheet summarization task. Start in the repository root with Python 3.13 and an active virtual environment. If `hf` is unavailable after installation, activate the same environment before downloading the data. The dry run checks the runner's argument wiring without starting Docker or calling a model endpoint.
+Prefer to prototype, debug, or run local **Ollama / vLLM / SGLang / OpenAI** models without installing Node.js or OpenClaw? Use the built-in pure-Python **`simple_agent`** backend (`--backend simple`). It implements **all 6 EC²-Bench collaboration strategies** natively in Python and emits the exact `chat.jsonl`, `cloud_assistant_audit.jsonl`, and `router_usage.json` schemas consumed by EC²-Bench graders and privacy auditing.
+
+**1. Zero-cost offline smoke check (no Docker, no OpenClaw, no API key):**
+
+```bash
+python -m simple_agent.cli \
+  --task-file tasks/EC2Bench/EC2Bench_task_28_spreadsheet_summary.md \
+  --mode agentic-advisor --workspace ./tmp_ws --output-dir ./tmp_out --mock
+```
+
+**2. Run directly against local Ollama / vLLM / SGLang (no JSON config edits needed):**
+
+```bash
+export EDGE_BASE_URL=http://localhost:11434/v1
+export EDGE_MODEL=qwen3:8b
+python scripts/run.py local-only --backend simple --runtime local \
+  --data-root ./ec2bench-data --task-filter '^EC2Bench_task_28_' --repeat 1 --skip-preflight
+```
+
+**3. Collaborative mode (local edge + hosted cloud API) or slim pure-Python Docker grading:**
+
+```bash
+export CLOUD_BASE_URL=https://openrouter.ai/api/v1
+export CLOUD_API_KEY="sk-or-..."
+export CLOUD_MODEL="z-ai/glm-5.3"
+docker build -f runtime/Dockerfile.simple -t ec2-bench-simple:latest .
+DOCKER_IMAGE=ec2-bench-simple:latest python scripts/run.py advisory --backend simple --runtime docker \
+  --data-root ./ec2bench-data --task-filter '^EC2Bench_task_28_' --repeat 1
+```
+
+> Both `simple` and `openclaw` backends share the exact same evaluation pipeline, task verifiers, and resource/privacy accounting. Use the default `--backend openclaw` to match the paper's OpenClaw runtime verbatim.
+
+### Check one task (Full OpenClaw Runtime)
+
+The example below selects a single spreadsheet summarization task with the default OpenClaw runtime (`--backend openclaw`). Start in the repository root with Python 3.11+ and an active virtual environment. If `hf` is unavailable after installation, activate the same environment before downloading the data. The dry run checks the runner's argument wiring without starting Docker or calling a model endpoint.
 
 ```bash
 python -m pip install -r requirements.txt huggingface_hub
@@ -197,12 +232,12 @@ hf download chengpingan/EC2-Bench --repo-type dataset \
 docker build -f runtime/Dockerfile -t ec2-bench-runtime:review .
 ```
 
-Set `EDGE_BASE_URL`, `EDGE_API_KEY`, `JUDGE_BASE_URL`, `JUDGE_API_KEY`, and `JUDGE_MODEL` in your local environment (see [`.env.example`](.env.example)). Pass a models config with an `edge` provider and the matching model ID, following [`configs/models.example.json`](configs/models.example.json). The bundled example config also expands `CLOUD_BASE_URL` and `CLOUD_API_KEY` because it contains both providers. With only an edge endpoint, use a copy of the example containing just the `edge` provider. Keep the environment placeholders in the config.
+Set `EDGE_BASE_URL`, `EDGE_API_KEY` (may be left empty for local Ollama/vLLM/SGLang — defaults to `"EMPTY"`), `JUDGE_BASE_URL`, `JUDGE_API_KEY`, and `JUDGE_MODEL` in your local environment (see [`.env.example`](.env.example)). [`configs/models.example.json`](configs/models.example.json) expands environment placeholders **lazily** (only validating providers active for the selected strategy), or you can omit `--models-config` entirely when `EDGE_BASE_URL` / `CLOUD_BASE_URL` are set in the environment.
 
 ```bash
 python scripts/run.py local-only --runtime docker --data-root ./ec2bench-data \
   --task-filter '^EC2Bench_task_28_' --repeat 1 --parallel 1 \
-  --edge-model edge/Qwen/Qwen3.5-9B --models-config /path/to/local-models.json \
+  --edge-model edge/Qwen/Qwen3.5-9B --models-config configs/models.example.json \
   --output-dir output/spreadsheet-smoke
 ```
 

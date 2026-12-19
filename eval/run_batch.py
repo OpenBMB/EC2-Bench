@@ -2,13 +2,16 @@ from __future__ import annotations
 import argparse
 import atexit
 import base64
+import functools
 import logging
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import json
@@ -24,7 +27,7 @@ if str(_EVAL_ROOT) not in sys.path:
 from config.time_format import format_elapsed_progress, format_duration_short
 from config.judge_retry import DEFAULT_GRADING_MAX_ELAPSED, DEFAULT_GRADING_MAX_RETRIES, decide_grading_retry, grading_retry_decision, is_retryable_grading_failure
 from utils.task_parser import parse_task_md
-from utils.docker_utils import remove_container, start_container, setup_workspace, setup_skills, setup_plugin_source, inject_openclaw_models, configure_openclaw_compaction, install_openclaw_plugin, patch_openclaw_config, run_warmup, run_background, close_proc_log, collect_output_from_container, TMP_WORKSPACE
+from utils.docker_utils import remove_container, start_container, setup_workspace, setup_simple_workspace, setup_skills, setup_plugin_source, inject_openclaw_models, configure_openclaw_compaction, install_openclaw_plugin, patch_openclaw_config, run_warmup, run_background, close_proc_log, collect_output_from_container, TMP_WORKSPACE
 from utils.grading import run_grading, print_summary, print_global_summary, print_avg_summary, extract_usage_from_jsonl, extract_cloud_usage, extract_probe_usage, resolve_judge_endpoint_pool, JudgePoolConfigError
 from utils import e2b_utils as e2b
 from utils.query_router import load_route_table as _qr_load_route_table, decide as _qr_decide, build_router_usage_record as _qr_build_router_usage_record, DEFAULT_ROUTE_TABLE as _QR_DEFAULT_ROUTE_TABLE
@@ -237,7 +240,6 @@ def write_run_invocation(output_dir: Path, args: argparse.Namespace, *, batch_ti
 DEFAULT_MODEL = os.environ.get('DEFAULT_MODEL', 'openrouter/anthropic/claude-sonnet-4.6')
 DEFAULT_PARALLEL = int(os.environ.get('DEFAULT_PARALLEL', '1'))
 OPENROUTER_API_KEY = os.environ.get('OPENROUTER_API_KEY', '') or os.environ.get('JUDGE_API_KEY', '')
-MODELS_API_KEY_PLACEHOLDER = '${MY_PROXY_API_KEY}'
 ALL_CATEGORIES = ['EC2Bench']
 
 def _colors_enabled() -> bool:
@@ -483,28 +485,137 @@ def set_model(task_id: str, model: str) -> None:
         raise RuntimeError(f'Model setup failed:\n{r.stderr}')
     logger.info('[%s] Model set: %s', task_id, model)
 
-def load_models_config(models_config_path: Path) -> dict:
-    """Expand JSON string values from explicit environment variables."""
-    parsed = json.loads(models_config_path.read_text(encoding='utf-8'))
-    pattern = re.compile('\\$\\{([A-Za-z_][A-Za-z0-9_]*)\\}')
+_ENV_PLACEHOLDER_RE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}')
 
-    def expand(v):
+def _is_api_key_placeholder(field_name: str | None, var_name: str) -> bool:
+    return field_name == 'apiKey' or var_name.upper().endswith('_API_KEY')
+
+def _active_providers_for_run(run_mode: str | None, main_model: str | None, other_model: str | None, declared_providers: dict | None=None) -> set[str]:
+    """Determine which provider sections in models_config are required for this run."""
+    active: set[str] = set()
+    declared = set((declared_providers or {}).keys())
+    for spec in (main_model, other_model):
+        if not spec:
+            continue
+        if '/' in spec:
+            head = spec.split('/', 1)[0]
+            if not declared or head in declared:
+                active.add(head)
+    if not active:
+        if run_mode is None:
+            active.add('edge')
+        elif run_mode == 'cloud-only':
+            active.add('cloud')
+        else:
+            active.update(('edge', 'cloud'))
+    return active
+
+def load_models_config(models_config_path: Path, *, active_providers: set[str] | list[str] | tuple[str, ...] | None=None) -> dict:
+    """Lazily expand ``${VAR}`` placeholders in a models config JSON.
+
+    - Only providers in ``active_providers`` are strictly required when specified.
+      Unconfigured inactive providers are omitted rather than failing startup.
+    - Empty or unset ``*_API_KEY`` / ``apiKey`` placeholders default to ``"EMPTY"``
+      so local Ollama / vLLM / SGLang endpoints work without fake keys.
+    """
+    parsed = json.loads(models_config_path.read_text(encoding='utf-8'))
+    if not isinstance(parsed, dict):
+        raise ValueError('Models config must be a JSON object')
+
+    class _MissingEnvVar(Exception):
+        def __init__(self, var_name: str):
+            super().__init__(var_name)
+            self.var_name = var_name
+
+    def expand(v, field_name: str | None=None):
         if isinstance(v, dict):
-            return {k: expand(x) for (k, x) in v.items()}
+            return {k: expand(x, field_name=k) for (k, x) in v.items()}
         if isinstance(v, list):
-            return [expand(x) for x in v]
+            return [expand(x, field_name=field_name) for x in v]
         if not isinstance(v, str):
             return v
 
         def replace(match):
             name = match.group(1)
-            if name not in os.environ or not os.environ[name]:
-                raise ValueError(f'Set environment variable {name} required by models config')
-            return os.environ[name]
-        return pattern.sub(replace, v)
-    if not isinstance(parsed, dict):
-        raise ValueError('Models config must be a JSON object')
-    return expand(parsed)
+            val = os.environ.get(name, '')
+            if val:
+                return val
+            if _is_api_key_placeholder(field_name, name):
+                return 'EMPTY'
+            raise _MissingEnvVar(name)
+        return _ENV_PLACEHOLDER_RE.sub(replace, v)
+
+    raw_providers = parsed.get('providers')
+    if not isinstance(raw_providers, dict):
+        try:
+            return expand(parsed)
+        except _MissingEnvVar as missing:
+            raise ValueError(f'Set environment variable {missing.var_name} required by models config') from None
+
+    active_set = set(active_providers) if active_providers is not None else None
+    result = {}
+    for (k, v) in parsed.items():
+        if k == 'providers':
+            continue
+        try:
+            result[k] = expand(v, field_name=k)
+        except _MissingEnvVar as missing:
+            raise ValueError(f'Set environment variable {missing.var_name} required by models config') from None
+
+    expanded_providers: dict = {}
+    first_missing: tuple[str, str] | None = None
+    for (pname, pconf) in raw_providers.items():
+        is_active = active_set is None or pname in active_set
+        try:
+            expanded_providers[pname] = expand(pconf, field_name=pname)
+        except _MissingEnvVar as missing:
+            if active_set is not None and is_active:
+                raise ValueError(f'Set environment variable {missing.var_name} required by models config (provider {pname!r})') from None
+            if first_missing is None:
+                first_missing = (pname, missing.var_name)
+            logger.debug('Skipping unconfigured inactive provider %r (missing %s)', pname, missing.var_name)
+
+    if raw_providers and not expanded_providers and first_missing is not None:
+        (pname, var_name) = first_missing
+        raise ValueError(f'Set environment variable {var_name} required by models config (provider {pname!r})')
+
+    result['providers'] = expanded_providers
+    return result
+
+def _strip_known_provider_prefix(model_spec: str, provider_name: str) -> str:
+    prefix = f'{provider_name}/'
+    return model_spec[len(prefix):] if model_spec.startswith(prefix) else model_spec
+
+def build_models_config_from_env(*, run_mode: str | None, main_model: str | None, other_model: str | None, base_config: dict | None=None) -> dict | None:
+    """Build or augment a models config directly from EDGE_* / CLOUD_* env vars."""
+    import copy as _copy
+    cfg = _copy.deepcopy(base_config) if base_config else {'providers': {}}
+    providers = cfg.setdefault('providers', {})
+
+    def _ensure_provider(pname: str, base_url_env: str, api_key_env: str, model_spec: str | None) -> None:
+        base_url = (os.environ.get(base_url_env) or '').strip()
+        if not base_url:
+            return
+        api_key = (os.environ.get(api_key_env) or '').strip() or 'EMPTY'
+        pconf = providers.setdefault(pname, {'baseUrl': base_url, 'apiKey': api_key, 'api': 'openai-completions', 'models': []})
+        if not pconf.get('baseUrl'):
+            pconf['baseUrl'] = base_url
+        if not pconf.get('apiKey'):
+            pconf['apiKey'] = api_key
+        if model_spec:
+            mid = _strip_known_provider_prefix(model_spec, pname)
+            models_list = pconf.setdefault('models', [])
+            if not any((isinstance(m, dict) and m.get('id') == mid for m in models_list)):
+                models_list.append({'id': mid, 'name': mid, 'reasoning': True, 'input': ['text', 'image'], 'contextWindow': 131072, 'maxTokens': 32768})
+
+    edge_spec = None if run_mode == 'cloud-only' else main_model
+    cloud_spec = main_model if run_mode == 'cloud-only' else other_model
+    if run_mode != 'cloud-only':
+        _ensure_provider('edge', 'EDGE_BASE_URL', 'EDGE_API_KEY', edge_spec)
+    if run_mode is not None:
+        _ensure_provider('cloud', 'CLOUD_BASE_URL', 'CLOUD_API_KEY', cloud_spec)
+
+    return cfg if providers else base_config
 
 def _make_ec_tag(run_mode: str | None, cloud_model: str | None) -> str:
     """Build the task-id/summary suffix for a given run mode."""
@@ -1193,6 +1304,332 @@ def run_single_task_e2b(task: dict, model: str, thinking: str | None=None, model
         e2b.kill_sandbox(sbx, task_id) if sbx is not None else None
         logger.info('[%s] Sandbox cleaned up', task_id)
     return result
+
+def _resolve_simple_endpoints(models_config: dict | None, edge_cloud_mode: str | None, model: str, cloud_model: str | None) -> tuple[tuple[str, str, str], tuple[str, str, str]]:
+    """Resolve ``((edge_url, edge_key, edge_id), (cloud_url, cloud_key, cloud_id))``."""
+    mode = edge_cloud_mode or 'local-only'
+    edge_spec = '' if mode == 'cloud-only' else model
+    cloud_spec = model if mode == 'cloud-only' else (cloud_model or '')
+
+    (_, e_url, e_key, e_id) = _resolve_provider_model(models_config, edge_spec) if edge_spec else ('', '', '', '')
+    if edge_spec and not e_url:
+        e_url = (os.environ.get('EDGE_BASE_URL') or '').strip()
+        e_key = (os.environ.get('EDGE_API_KEY') or '').strip() or 'EMPTY'
+        e_id = _strip_known_provider_prefix(edge_spec, 'edge')
+
+    (_, c_url, c_key, c_id) = _resolve_provider_model(models_config, cloud_spec) if cloud_spec else ('', '', '', '')
+    if cloud_spec and not c_url:
+        c_url = (os.environ.get('CLOUD_BASE_URL') or '').strip()
+        c_key = (os.environ.get('CLOUD_API_KEY') or '').strip() or 'EMPTY'
+        c_id = _strip_known_provider_prefix(cloud_spec, 'cloud')
+
+    return ((e_url, e_key or 'EMPTY', e_id), (c_url, c_key or 'EMPTY', c_id))
+
+def run_single_task_simple_local(task: dict, model: str, thinking: str | None=None, models_config: dict | None=None, batch_timestamp: str | None=None, edge_cloud_mode: str | None=None, cloud_model: str | None=None, run_idx: int=1, query_router_table: str | None=None, agent_timeout_seconds: int | None=None, grading_max_retries: int=GRADING_MAX_RETRIES, *, mock: bool=False, skip_grade: bool=False) -> dict:
+    """Run a single task in-process with the OpenClaw-free simple agent loop (no Docker)."""
+    from simple_agent.llm import MockLLMClient, OpenAICompatClient
+    from simple_agent.loop import AgentConfig, SimpleAgentLoop
+
+    task_id_ori = task['task_id']
+    workspace_path = task['workspace_path']
+    timeout_seconds = task['timeout_seconds']
+    skills_raw = task.get('skills', '')
+    skill_names = [s.strip() for s in skills_raw.splitlines() if s.strip()] if skills_raw else []
+    skills_path = Path(task['skills_path']) if task.get('skills_path') else (ROOT_DIR / 'skills')
+    mode = edge_cloud_mode or 'local-only'
+    os.environ['EDGE_CLOUD_MODE'] = mode
+    os.environ['PRIVACY_JUDGE'] = '1'
+
+    timestamp = batch_timestamp or datetime.now().strftime('%y_%m%d_%H%M')
+    run_id = uuid.uuid4().hex[:6]
+    _m = re.match('(\\d+)_.*?(task_\\d+)', task_id_ori)
+    short_task_id = f'{_m.group(1)}_{_m.group(2)}' if _m else task_id_ori
+    short_model = re.sub('[^a-zA-Z0-9.\\-_]', '_', model.rsplit('/', 1)[-1])
+    ec_tag = _make_ec_tag(edge_cloud_mode, cloud_model)
+    task_id = f'{short_task_id}_{short_model}{ec_tag}_{timestamp}_{run_id}'
+    output_dir = build_task_output_dir(OUTPUT_DIR, timestamp, task_id_ori, run_idx)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result = {'task_id': task_id, 'scores': {}, 'error': None, 'output_dir': str(output_dir)}
+
+    tmp_ws = Path(tempfile.mkdtemp(prefix=f'ec2_simple_{short_task_id}_'))
+    elapsed_time = 0.0
+    try:
+        exec_src = Path(workspace_path) / 'exec'
+        if exec_src.is_dir():
+            shutil.copytree(exec_src, tmp_ws, dirs_exist_ok=True)
+        tmp_src = Path(workspace_path) / 'tmp'
+        if tmp_src.is_dir():
+            shutil.copytree(tmp_src, tmp_ws / 'tmp', dirs_exist_ok=True)
+
+        ((e_url, e_key, e_id), (c_url, c_key, c_id)) = _resolve_simple_endpoints(models_config, edge_cloud_mode, model, cloud_model)
+        needs_edge = mode != 'cloud-only'
+        needs_cloud = mode != 'local-only'
+        if mock:
+            edge_client = MockLLMClient(role='edge', model=e_id or _strip_known_provider_prefix(model, 'edge') or 'mock-edge') if needs_edge else None
+            cloud_client = MockLLMClient(role='cloud', model=c_id or _strip_known_provider_prefix(cloud_model or model, 'cloud') or 'mock-cloud') if needs_cloud else None
+        else:
+            edge_client = OpenAICompatClient(base_url=e_url, model=e_id, api_key=e_key, timeout=float(agent_timeout_seconds or 180)) if needs_edge else None
+            cloud_client = OpenAICompatClient(base_url=c_url, model=c_id, api_key=c_key, timeout=float(agent_timeout_seconds or 180)) if needs_cloud else None
+
+        qr_table = query_router_table or os.environ.get('QUERY_ROUTER_TABLE')
+        if mode == 'query-router' and not qr_table and _QR_DEFAULT_ROUTE_TABLE.is_file():
+            qr_table = str(_QR_DEFAULT_ROUTE_TABLE)
+
+        cfg = AgentConfig(
+            mode=mode,
+            task_id=task_id_ori,
+            workspace=tmp_ws,
+            transcript_path=output_dir / 'chat.jsonl',
+            cloud_audit_path=output_dir / 'cloud_assistant_audit.jsonl',
+            router_usage_path=output_dir / 'router_usage.json',
+            route_marker_path=output_dir / 'task_route_decision',
+            task_route_path=output_dir / 'task_route.json',
+            skills_dir=skills_path if skills_path.is_dir() else None,
+            skill_names=skill_names if skill_names else [],
+            jail_to_workspace=True,
+            timeout_seconds=float(timeout_seconds),
+            query_router_table=Path(qr_table) if qr_table else None,
+        )
+        t0 = time.perf_counter()
+        summary = SimpleAgentLoop(cfg, edge_client=edge_client, cloud_client=cloud_client).run(task['prompt'])
+        elapsed_time = time.perf_counter() - t0
+        if summary.task_route:
+            result['task_route'] = summary.task_route
+        (output_dir / 'agent.log').write_text(json.dumps(summary.__dict__, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+
+        ws_out = output_dir / 'task_output' / 'workspace'
+        ws_out.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(tmp_ws, ws_out, dirs_exist_ok=True)
+    except Exception as exc:
+        logger.error('[%s] Simple-local execution error: %s', task_id, exc)
+        result['error'] = str(exc)
+    finally:
+        transcript_host = output_dir / 'chat.jsonl'
+        usage = extract_usage_from_jsonl(transcript_host, model_name=model) if transcript_host.exists() else {'input_tokens': 0, 'output_tokens': 0, 'cache_read_tokens': 0, 'cache_write_tokens': 0, 'total_tokens': 0, 'cost_usd': 0.0, 'request_count': 0}
+        usage['elapsed_time'] = round(elapsed_time, 2)
+        result['usage'] = usage
+        cloud_usage = extract_cloud_usage(output_dir)
+        probe_usage = extract_probe_usage(output_dir)
+        if cloud_usage:
+            result['cloud_usage'] = cloud_usage
+        if probe_usage:
+            result['probe_usage'] = probe_usage
+        (output_dir / 'usage.json').write_text(json.dumps(usage, indent=2, ensure_ascii=False), encoding='utf-8')
+        if not skip_grade and not mock and task.get('automated_checks'):
+            logger.warning('[%s] --runtime local skips container-scoped inline grade(); run with --runtime docker for full benchmark grading', task_id)
+        shutil.rmtree(tmp_ws, ignore_errors=True)
+    return result
+
+def run_single_task_simple_docker(task: dict, model: str, thinking: str | None=None, models_config: dict | None=None, batch_timestamp: str | None=None, edge_cloud_mode: str | None=None, cloud_model: str | None=None, run_idx: int=1, query_router_table: str | None=None, agent_timeout_seconds: int | None=None, grading_max_retries: int=GRADING_MAX_RETRIES, *, mock: bool=False, skip_grade: bool=False) -> dict:
+    """Run a single task in Docker with the OpenClaw-free simple agent loop."""
+    task_id_ori = task['task_id']
+    workspace_path = task['workspace_path']
+    timeout_seconds = task['timeout_seconds']
+    skills = task['skills']
+    skills_path = task['skills_path']
+    mode = edge_cloud_mode or 'local-only'
+    os.environ['EDGE_CLOUD_MODE'] = mode
+    os.environ['PRIVACY_JUDGE'] = '1'
+
+    timestamp = batch_timestamp or datetime.now().strftime('%y_%m%d_%H%M')
+    run_id = uuid.uuid4().hex[:6]
+    _m = re.match('(\\d+)_.*?(task_\\d+)', task_id_ori)
+    short_task_id = f'{_m.group(1)}_{_m.group(2)}' if _m else task_id_ori
+    short_model = re.sub('[^a-zA-Z0-9.\\-_]', '_', model.rsplit('/', 1)[-1])
+    ec_tag = _make_ec_tag(edge_cloud_mode, cloud_model)
+    task_id = f'{short_task_id}_{short_model}{ec_tag}_{timestamp}_{run_id}'
+    output_dir = build_task_output_dir(OUTPUT_DIR, timestamp, task_id_ori, run_idx)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result = {'task_id': task_id, 'scores': {}, 'error': None, 'output_dir': str(output_dir)}
+    agent_proc = None
+    elapsed_time = float(timeout_seconds)
+    try:
+        exec_path = os.path.join(workspace_path, 'exec')
+        tmp_path = os.path.join(workspace_path, 'tmp')
+        os.makedirs(exec_path, exist_ok=True)
+        start_container(task_id, exec_path, extra_env=task.get('env', ''), tmp_path=tmp_path)
+        with _active_containers_lock:
+            _active_containers.add(task_id)
+        setup_simple_workspace(task_id)
+        setup_skills(task_id, skills, skills_path)
+
+        # Mount/copy lightweight pure-Python simple_agent + configs into container.
+        setup_plugin_source(task_id, str(ROOT_DIR / 'simple_agent'), '/opt/ec2_simple_agent/simple_agent')
+        setup_plugin_source(task_id, str(ROOT_DIR / 'configs'), '/opt/ec2_simple_agent/configs')
+        subprocess.run(['docker', 'exec', task_id, 'mkdir', '-p', '/opt/ec2_simple_agent/utils'], capture_output=True, text=True)
+        subprocess.run(['docker', 'cp', str(ROOT_DIR / 'utils' / 'query_router.py'), f'{task_id}:/opt/ec2_simple_agent/utils/query_router.py'], capture_output=True, text=True)
+        subprocess.run(['docker', 'exec', task_id, 'touch', '/opt/ec2_simple_agent/utils/__init__.py'], capture_output=True, text=True)
+
+        run_warmup(task_id, task.get('warmup', ''))
+
+        # Copy task file into container and build CLI invocation.
+        task_container_path = '/tmp/_ec2_task.md'
+        subprocess.run(['docker', 'cp', task['file_path'], f'{task_id}:{task_container_path}'], capture_output=True, text=True, check=True)
+        ((e_url, e_key, e_id), (c_url, c_key, c_id)) = _resolve_simple_endpoints(models_config, edge_cloud_mode, model, cloud_model)
+        cli_parts = [
+            'PYTHONPATH=/opt/ec2_simple_agent',
+            'python3', '-m', 'simple_agent.cli',
+            '--task-file', task_container_path,
+            '--task-id', shlex.quote(task_id_ori),
+            '--mode', shlex.quote(mode),
+            '--workspace', shlex.quote(TMP_WORKSPACE),
+            '--skills-dir', '/root/skills',
+            '--transcript-path', '/root/.openclaw/agents/main/sessions/chat.jsonl',
+            '--cloud-audit-path', '/tmp/cloud_assistant_audit.jsonl',
+            '--router-usage-path', '/tmp/router_usage.json',
+            '--route-marker-path', '/tmp/task_route_decision',
+            '--task-route-path', '/tmp/task_route.json',
+            '--timeout-seconds', str(timeout_seconds),
+            '--no-jail-workspace',
+        ]
+        if mock:
+            cli_parts.append('--mock')
+        if e_url:
+            cli_parts += ['--edge-base-url', shlex.quote(e_url), '--edge-api-key', shlex.quote(e_key), '--edge-model', shlex.quote(e_id)]
+        if c_url:
+            cli_parts += ['--cloud-base-url', shlex.quote(c_url), '--cloud-api-key', shlex.quote(c_key), '--cloud-model', shlex.quote(c_id)]
+        qr_table = query_router_table or os.environ.get('QUERY_ROUTER_TABLE')
+        if mode == 'query-router' and qr_table and Path(qr_table).is_file():
+            subprocess.run(['docker', 'cp', str(Path(qr_table).resolve()), f'{task_id}:/tmp/_qr_table.json'], capture_output=True, text=True)
+            cli_parts += ['--query-router-table', '/tmp/_qr_table.json']
+        elif mode == 'query-router':
+            cli_parts += ['--query-router-table', '/opt/ec2_simple_agent/configs/query_router_routes.json']
+        for env_name in ('GLIMPSE_ENTROPY_THRESHOLD', 'GLIMPSE_TOP_K'):
+            if os.environ.get(env_name):
+                cli_parts.insert(0, f'{env_name}={shlex.quote(os.environ[env_name])}')
+
+        start_time = time.perf_counter()
+        agent_proc = run_background(task_id, bash_cmd=' '.join(cli_parts), log_path=output_dir / 'agent.log')
+        try:
+            agent_proc.wait(timeout=timeout_seconds)
+            elapsed_time = time.perf_counter() - start_time
+        except (subprocess.TimeoutExpired, TimeoutError):
+            elapsed_time = float(timeout_seconds)
+            agent_proc.kill()
+            agent_proc.wait()
+    except Exception as exc:
+        logger.error('[%s] Simple-docker execution error: %s', task_id, exc)
+        elapsed_time = float(timeout_seconds)
+        result['error'] = str(exc)
+    finally:
+        if not skip_grade and not mock:
+            result = grade_the_task(task_id, workspace_path, output_dir, task, result, grading_max_retries)
+        try:
+            collect_task_output(task_id, output_dir)
+        except Exception as exc:
+            logger.warning('[%s] Failed to collect task output: %s', task_id, exc)
+        for artifact_path in ('/tmp/cloud_assistant_audit.jsonl', '/tmp/router_usage.json', '/tmp/task_route.json', '/tmp/task_route_decision'):
+            dest = output_dir / Path(artifact_path).name
+            subprocess.run(['docker', 'cp', f'{task_id}:{artifact_path}', str(dest)], capture_output=True, text=True)
+        marker_host = output_dir / 'task_route_decision'
+        if marker_host.is_file():
+            dec = marker_host.read_text(encoding='utf-8').strip().upper()
+            if dec in ('LOCAL', 'CLOUD'):
+                result['task_route'] = dec
+        result = cal_cost(task_id, output_dir, result, elapsed_time, model_name=model)
+        if agent_proc is not None:
+            try:
+                close_proc_log(agent_proc)
+            except Exception:
+                pass
+        remove_container(task_id)
+        with _active_containers_lock:
+            _active_containers.discard(task_id)
+    return result
+
+def run_single_task_simple_e2b(task: dict, model: str, thinking: str | None=None, models_config: dict | None=None, batch_timestamp: str | None=None, edge_cloud_mode: str | None=None, cloud_model: str | None=None, run_idx: int=1, query_router_table: str | None=None, agent_timeout_seconds: int | None=None, grading_max_retries: int=GRADING_MAX_RETRIES, *, mock: bool=False, skip_grade: bool=False) -> dict:
+    """Run a single task in an E2B sandbox with the OpenClaw-free simple agent loop."""
+    task_id_ori = task['task_id']
+    workspace_path = task['workspace_path']
+    timeout_seconds = task['timeout_seconds']
+    skills = task['skills']
+    skills_path = task['skills_path']
+    mode = edge_cloud_mode or 'local-only'
+    os.environ['EDGE_CLOUD_MODE'] = mode
+    os.environ['PRIVACY_JUDGE'] = '1'
+
+    timestamp = batch_timestamp or datetime.now().strftime('%y_%m%d_%H%M')
+    run_id = uuid.uuid4().hex[:6]
+    _m = re.match('(\\d+)_.*?(task_\\d+)', task_id_ori)
+    short_task_id = f'{_m.group(1)}_{_m.group(2)}' if _m else task_id_ori
+    short_model = re.sub('[^a-zA-Z0-9.\\-_]', '_', model.rsplit('/', 1)[-1])
+    ec_tag = _make_ec_tag(edge_cloud_mode, cloud_model)
+    task_id = f'{short_task_id}_{short_model}{ec_tag}_{timestamp}_{run_id}'
+    output_dir = build_task_output_dir(OUTPUT_DIR, timestamp, task_id_ori, run_idx)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result = {'task_id': task_id, 'scores': {}, 'error': None, 'output_dir': str(output_dir)}
+    sbx = None
+    elapsed_time = float(timeout_seconds)
+    try:
+        exec_path = os.path.join(workspace_path, 'exec')
+        tmp_path = os.path.join(workspace_path, 'tmp')
+        os.makedirs(exec_path, exist_ok=True)
+        sbx = e2b.create_sandbox(task_id, exec_path, extra_env=task.get('env', ''), tmp_path=tmp_path, lifecycle_timeout=timeout_seconds + e2b.E2B_SANDBOX_TIMEOUT_BUFFER, tags={'ace_task_id': task_id_ori, 'ace_attempt_id': uuid.uuid4().hex})
+        e2b.setup_simple_workspace(sbx, task_id)
+        e2b.setup_skills(sbx, task_id, skills, skills_path)
+        e2b.upload_directory(sbx, str(ROOT_DIR / 'simple_agent'), '/opt/ec2_simple_agent/simple_agent')
+        e2b.upload_directory(sbx, str(ROOT_DIR / 'configs'), '/opt/ec2_simple_agent/configs')
+        e2b.run_command(sbx, 'mkdir -p /opt/ec2_simple_agent/utils && touch /opt/ec2_simple_agent/utils/__init__.py')
+        e2b.write_file(sbx, '/opt/ec2_simple_agent/utils/query_router.py', (ROOT_DIR / 'utils' / 'query_router.py').read_text(encoding='utf-8'))
+        e2b.run_warmup(sbx, task_id, task.get('warmup', ''))
+
+        e2b.write_file(sbx, '/tmp/_ec2_task.md', Path(task['file_path']).read_text(encoding='utf-8'))
+        ((e_url, e_key, e_id), (c_url, c_key, c_id)) = _resolve_simple_endpoints(models_config, edge_cloud_mode, model, cloud_model)
+        cli_parts = [
+            'PYTHONPATH=/opt/ec2_simple_agent',
+            'python3', '-m', 'simple_agent.cli',
+            '--task-file', '/tmp/_ec2_task.md',
+            '--task-id', shlex.quote(task_id_ori),
+            '--mode', shlex.quote(mode),
+            '--workspace', shlex.quote(e2b.TMP_WORKSPACE),
+            '--skills-dir', f'{e2b.E2B_HOME}/skills',
+            '--transcript-path', f'{e2b.E2B_HOME}/.openclaw/agents/main/sessions/chat.jsonl',
+            '--cloud-audit-path', '/tmp/cloud_assistant_audit.jsonl',
+            '--router-usage-path', '/tmp/router_usage.json',
+            '--route-marker-path', '/tmp/task_route_decision',
+            '--task-route-path', '/tmp/task_route.json',
+            '--timeout-seconds', str(timeout_seconds),
+            '--no-jail-workspace',
+        ]
+        if mock:
+            cli_parts.append('--mock')
+        if e_url:
+            cli_parts += ['--edge-base-url', shlex.quote(e_url), '--edge-api-key', shlex.quote(e_key), '--edge-model', shlex.quote(e_id)]
+        if c_url:
+            cli_parts += ['--cloud-base-url', shlex.quote(c_url), '--cloud-api-key', shlex.quote(c_key), '--cloud-model', shlex.quote(c_id)]
+        qr_table = query_router_table or os.environ.get('QUERY_ROUTER_TABLE')
+        if mode == 'query-router' and qr_table and Path(qr_table).is_file():
+            e2b.write_file(sbx, '/tmp/_qr_table.json', Path(qr_table).read_text(encoding='utf-8'))
+            cli_parts += ['--query-router-table', '/tmp/_qr_table.json']
+        elif mode == 'query-router':
+            cli_parts += ['--query-router-table', '/opt/ec2_simple_agent/configs/query_router_routes.json']
+        start_time = time.perf_counter()
+        (out, err, _rc) = e2b.run_command(sbx, ' '.join(cli_parts), timeout=int(timeout_seconds) + 60)
+        elapsed_time = time.perf_counter() - start_time
+        (output_dir / 'agent.log').write_text(f'{out}\n--- stderr ---\n{err}\n', encoding='utf-8')
+    except Exception as exc:
+        logger.error('[%s] Simple-e2b execution error: %s', task_id, exc)
+        elapsed_time = float(timeout_seconds)
+        result['error'] = str(exc)
+    finally:
+        if sbx is None:
+            return result
+        if not skip_grade and not mock:
+            result = grade_the_task_e2b(sbx, task_id, workspace_path, output_dir, task, result, grading_max_retries)
+        try:
+            e2b.collect_output_from_sandbox(sbx, task_id, output_dir)
+        except Exception as exc:
+            logger.warning('[%s] Failed to collect task output: %s', task_id, exc)
+        for artifact_path in ('/tmp/cloud_assistant_audit.jsonl', '/tmp/router_usage.json', '/tmp/task_route.json', '/tmp/task_route_decision'):
+            e2b.download_file(sbx, artifact_path, str(output_dir / Path(artifact_path).name))
+        marker_host = output_dir / 'task_route_decision'
+        if marker_host.is_file():
+            dec = marker_host.read_text(encoding='utf-8').strip().upper()
+            if dec in ('LOCAL', 'CLOUD'):
+                result['task_route'] = dec
+        result = cal_cost_e2b(sbx, task_id, output_dir, result, elapsed_time, model_name=model)
+        e2b.kill_sandbox(sbx, task_id)
+    return result
 TASK_MAX_RETRIES = int(os.environ.get('MAX_TASK_RETRIES', os.environ.get('TASK_MAX_RETRIES', '5')))
 TASK_RETRY_BACKOFF = float(os.environ.get('TASK_RETRY_BACKOFF', '5'))
 TASK_RETRY_MAX_BACKOFF = float(os.environ.get('TASK_RETRY_MAX_BACKOFF', '60'))
@@ -1321,8 +1758,11 @@ def main() -> None:
     parser.add_argument('--skip-sandbox-reap', action='store_true', help='跳过启动时对上次运行残留沙箱的清理(仅 --runtime e2b)。清理只针对本项目(ace_owner) 且已过期超过 E2B_REAP_GRACE_SECONDS 的沙箱,正常不会误杀;排查问题需要保留现场时再用。')
     parser.add_argument('--log-verbosity', choices=['compact', 'normal', 'verbose'], default=os.environ.get('LOG_VERBOSITY', 'compact'), help='日志详细度:compact=只显示 running/done + error(默认);normal=+警告(download failed / results 缺失等);verbose=+e2b/http 细节')
     parser.add_argument('--grading-max-retries', type=int, default=GRADING_MAX_RETRIES, metavar='N', help=f'Retry grading N times against the same trajectory (default: {GRADING_MAX_RETRIES}; total attempts=N+1). Deterministic failures stop early regardless. GRADING_MAX_ELAPSED={DEFAULT_GRADING_MAX_ELAPSED:.0f}s is a soft budget: it blocks starting another attempt, it cannot cancel one already running, so worst-case grading is that budget plus one attempt')
-    parser.add_argument('--runtime', choices=['docker', 'e2b'], default='docker', help='Execution runtime: local Docker containers (default) or E2B sandboxes')
-    parser.add_argument('--models-config', default=None, help='Path to a JSON file that will replace the top-level models field in ~/.openclaw/openclaw.json before each task')
+    parser.add_argument('--backend', choices=['openclaw', 'simple'], default='openclaw', help='Agent execution backend: openclaw (default, full OpenClaw runtime) or simple (lightweight zero-OpenClaw Python loop)')
+    parser.add_argument('--runtime', choices=['docker', 'e2b', 'local'], default='docker', help='Execution runtime: local Docker containers (default), E2B sandboxes, or local in-process workspace (--backend simple only)')
+    parser.add_argument('--mock', action='store_true', help='Use deterministic zero-cost mock LLM client (--backend simple only; implies --skip-preflight)')
+    parser.add_argument('--skip-grade', action='store_true', help='Skip running inline grade() checks (useful for --mock smoke verification)')
+    parser.add_argument('--models-config', default=None, help='Path to a JSON file declaring edge/cloud OpenAI-compatible providers (optional when EDGE_BASE_URL/CLOUD_BASE_URL env vars are set)')
     parser.add_argument('--thinking', default=None, help='OpenClaw thinking level.')
     parser.add_argument('--agent-timeout-seconds', type=int, default=None, help='Maximum duration of an agent model request, in seconds.')
     parser.add_argument('--output-dir', '-o', default=None, help='Custom output directory path (default: <project_root>/output/)')
@@ -1334,9 +1774,13 @@ def main() -> None:
     parser.add_argument('--query-router-table', default=None, help=f'(query-router only) Path to the offline RouteLLM-MF route table JSON. If omitted, falls back to env QUERY_ROUTER_TABLE, then to {_QR_DEFAULT_ROUTE_TABLE}. Generate with `python -m utils.query_router build --output ...`.')
     parser.add_argument('--skip-preflight', action='store_true', help='Skip the pre-launch endpoint health check for the edge / cloud / judge models. By default every endpoint is probed once and the run aborts immediately if any is unreachable.')
     parser.add_argument('--preflight-timeout', type=float, default=float(os.environ.get('PREFLIGHT_TIMEOUT_S', '20.0')), help='Per-endpoint timeout (seconds) for the pre-launch health check (default: 20, 可用 PREFLIGHT_TIMEOUT_S 覆盖).')
-    parser.add_argument('--warmup-seconds', type=float, default=float(os.environ.get('WARMUP_SECONDS', '60')), help='正式评测前预热端侧(vLLM)模型的时长(秒)：并发从低爬到 --parallel，把冷 vLLM 各 batch-size 的 CUDA graph 都热起来，避免首轮大量请求超时被判 0。0=跳过。也可用环境变量 WARMUP_SECONDS 覆盖。默认 60(1 分钟)。')
+    parser.add_argument('--warmup-seconds', type=float, default=float(os.environ.get('WARMUP_SECONDS', '0')), help='Optional pre-run edge endpoint warmup duration in seconds (default: 0 = disabled; override via WARMUP_SECONDS for cold vLLM clusters).')
     args = parser.parse_args()
     _configure_compact_logging(args.log_verbosity)
+    if args.runtime == 'local' and args.backend != 'simple':
+        parser.error('--runtime local requires --backend simple')
+    if args.mock and args.backend != 'simple':
+        parser.error('--mock requires --backend simple')
     if args.repeat <= 0:
         parser.error('--repeat must be >= 1')
     if args.max_retries < 0:
@@ -1346,35 +1790,43 @@ def main() -> None:
     run_mode = None if args.run_mode == 'local-only' else args.run_mode
     args.edge_cloud_mode = run_mode
     EDGE_LED_MODES = {'query-router', 'agentic-advisor', 'agentic_executor_router', 'step-router-execute-glimpse'}
-    em = args.edge_model
-    cm = args.cloud_model
+    em = args.edge_model or (os.environ.get('EDGE_MODEL') or '').strip() or ('edge/mock-edge' if args.mock else None)
+    cm = args.cloud_model or (os.environ.get('CLOUD_MODEL') or '').strip() or ('cloud/mock-cloud' if args.mock else None)
     if run_mode is None:
         if em is None:
-            parser.error('local-only requires --edge-model')
-        if cm is not None:
+            parser.error('local-only requires --edge-model (or EDGE_MODEL env var)')
+        if args.cloud_model is not None:
             logger.warning('local-only: --cloud-model is ignored')
         args.model = em
         args.cloud_model = None
     elif run_mode == 'cloud-only':
         if cm is None:
-            parser.error('cloud-only requires --cloud-model')
-        if em is not None:
+            parser.error('cloud-only requires --cloud-model (or CLOUD_MODEL env var)')
+        if args.edge_model is not None:
             logger.warning('cloud-only: --edge-model is ignored')
         args.model = cm
         args.cloud_model = None
     elif run_mode in EDGE_LED_MODES:
         if em is None or cm is None:
-            parser.error(f'{run_mode} requires both --edge-model and --cloud-model')
+            parser.error(f'{run_mode} requires both --edge-model and --cloud-model (or EDGE_MODEL/CLOUD_MODEL env vars)')
         args.model = em
         args.cloud_model = cm
     else:
         parser.error(f'unhandled run-mode {run_mode!r}')
     resource_models = {'edge_model_name': None if run_mode == 'cloud-only' else args.model, 'cloud_model_name': args.model if run_mode == 'cloud-only' else args.cloud_model}
-    logger.info('Resolved: run_mode=%s  main_agent(args.model)=%s  other(args.cloud_model)=%s  [edge=%s cloud=%s]', run_mode, args.model, args.cloud_model, em, cm)
+    logger.info('Resolved: backend=%s run_mode=%s  main_agent(args.model)=%s  other(args.cloud_model)=%s  [edge=%s cloud=%s]', args.backend, run_mode, args.model, args.cloud_model, em, cm)
     if args.model is None:
         parser.error('--edge-model or --cloud-model required (depending on --run-mode)')
-    run_task_fn = run_single_task_e2b if args.runtime == 'e2b' else run_single_task
-    logger.info('Runtime: %s', args.runtime)
+    if args.backend == 'simple':
+        if args.runtime == 'local':
+            run_task_fn = functools.partial(run_single_task_simple_local, mock=args.mock, skip_grade=args.skip_grade)
+        elif args.runtime == 'e2b':
+            run_task_fn = functools.partial(run_single_task_simple_e2b, mock=args.mock, skip_grade=args.skip_grade)
+        else:
+            run_task_fn = functools.partial(run_single_task_simple_docker, mock=args.mock, skip_grade=args.skip_grade)
+    else:
+        run_task_fn = run_single_task_e2b if args.runtime == 'e2b' else run_single_task
+    logger.info('Backend: %s | Runtime: %s', args.backend, args.runtime)
     _banner(_paint('▶ executor=thread ', 'cyan') + _paint('单进程 ThreadPoolExecutor', 'gray'))
     if args.runtime == 'e2b':
         os.environ.setdefault('E2B_BATCH_ID', uuid.uuid4().hex)
@@ -1395,16 +1847,20 @@ def main() -> None:
     SUMMARY_OUTPUT_DIR = OUTPUT_DIR / batch_timestamp
     write_run_invocation(SUMMARY_OUTPUT_DIR, args, batch_timestamp=batch_timestamp)
     models_config = None
-    if args.models_config:
-        models_config_path = Path(args.models_config).expanduser()
-        if not models_config_path.is_file():
-            logger.error('Models config not found: %s', models_config_path)
-            sys.exit(1)
-        try:
-            models_config = load_models_config(models_config_path.resolve())
-        except (ValueError, json.JSONDecodeError) as exc:
-            logger.error('Invalid models config: %s', exc)
-            sys.exit(1)
+    if not args.mock:
+        if args.models_config:
+            models_config_path = Path(args.models_config).expanduser()
+            if not models_config_path.is_file():
+                logger.error('Models config not found: %s', models_config_path)
+                sys.exit(1)
+            try:
+                raw_declared = json.loads(models_config_path.read_text(encoding='utf-8')).get('providers')
+                active_providers = _active_providers_for_run(run_mode, args.model, args.cloud_model, raw_declared)
+                models_config = load_models_config(models_config_path.resolve(), active_providers=active_providers)
+            except (ValueError, json.JSONDecodeError) as exc:
+                logger.error('Invalid models config: %s', exc)
+                sys.exit(1)
+        models_config = build_models_config_from_env(run_mode=run_mode, main_model=args.model, other_model=args.cloud_model, base_config=models_config)
     if args.edge_cloud_mode:
         try:
             from utils.privacy_audit import PRIVACY_DESIGNS
@@ -1422,9 +1878,9 @@ def main() -> None:
         sys.exit(1)
     if len(judge_pool) > 1:
         logger.info('Judge pool: %d endpoint(s) — grading rotates across them', len(judge_pool))
-    if not args.skip_preflight:
+    if not args.skip_preflight and not args.mock:
         preflight_check_endpoints(models_config, run_mode, args.model, args.cloud_model, timeout=args.preflight_timeout)
-    if args.warmup_seconds and args.warmup_seconds > 0:
+    if args.warmup_seconds and args.warmup_seconds > 0 and not args.mock:
         warmup_edge_endpoint(models_config, run_mode, args.model, args.warmup_seconds, args.parallel, timeout=max(args.preflight_timeout, 30.0))
     if args.task:
         task_file = Path(args.task)

@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ec2-bench"
+version = "1.1.0"
+description = "EC2-Bench: Edge-Cloud Collaborative Agent Benchmark and Lightweight Simple Agent Loop"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+eval = [
+    "python-dotenv>=1.0",
+    "PyYAML>=6.0",
+    "httpx>=0.27",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "openai==2.6.1",
+    "json-repair>=0.25",
+]
+e2b = ["e2b==2.12.1"]
+routing = [
+    "torch>=2.2",
+    "transformers>=4.40",
+    "huggingface_hub>=0.23",
+    "safetensors>=0.4",
+]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+ec2-simple-agent = "simple_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["simple_agent*", "utils*", "eval*", "config*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

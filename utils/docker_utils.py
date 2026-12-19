@@ -10,6 +10,7 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 DOCKER_IMAGE = os.environ.get('DOCKER_IMAGE', 'ec2-bench-runtime:review')
 TMP_WORKSPACE = os.environ.get('TMP_WORKSPACE', '/tmp_workspace')
+WARMUP_SCRIPT_TIMEOUT = int(os.environ.get('WARMUP_SCRIPT_TIMEOUT', '120'))
 OPENCLAW_CONTEXT_WINDOW = 131072
 OPENCLAW_COMPACTION_RESERVE_TOKENS = 40000
 OPENCLAW_COMPACTION_KEEP_RECENT_TOKENS = 16000
@@ -46,7 +47,7 @@ def start_container(task_id: str, workspace_path: str, extra_env: str='', tmp_pa
     if JUDGE_MODEL:
         env_args += ['-e', f'JUDGE_MODEL={JUDGE_MODEL}']
         logger.info('[%s] Injecting JUDGE_MODEL=%s', task_id, JUDGE_MODEL)
-    cmd = ['docker', 'run', '-d', '--name', task_id, *env_args, '-v', f'{workspace_path}:/app:ro', DOCKER_IMAGE, '/bin/bash', '-c', 'tail -f /dev/null']
+    cmd = ['docker', 'run', '-d', '--name', task_id, '--add-host=host.docker.internal:host-gateway', *env_args, '-v', f'{workspace_path}:/app:ro', DOCKER_IMAGE, '/bin/bash', '-c', 'tail -f /dev/null']
     logger.info('[%s] Starting container, mounting %s → /app (ro)', task_id, workspace_path)
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
@@ -86,6 +87,17 @@ def setup_workspace(task_id: str, thinking: str | None=None) -> None:
         _install_openclaw_search_plugin(task_id, 'serper-search', SERPER_PLUGIN_DIR, 'SERPER_API_KEY')
     elif SEARCH_PROVIDER not in ('', 'none', 'disabled'):
         raise ValueError('SEARCH_PROVIDER must be serper or none')
+
+def setup_simple_workspace(task_id: str) -> None:
+    """Prepare workspace and transcript directories for the OpenClaw-free simple backend."""
+    logger.info('[%s] Copying /app → %s (simple backend)', task_id, TMP_WORKSPACE)
+    r = subprocess.run(
+        ['docker', 'exec', task_id, '/bin/bash', '-c',
+         f'mkdir -p {TMP_WORKSPACE} /root/.openclaw/agents/main/sessions /root/skills && cp -r /app/. {TMP_WORKSPACE} && chmod -R u+w {TMP_WORKSPACE}'],
+        capture_output=True, text=True, timeout=60,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f'Workspace copy failed:\n{r.stderr}')
 
 def setup_skills(task_id: str, skills: str, skills_path: str) -> None:
     for line in skills.splitlines():
@@ -131,19 +143,48 @@ def configure_openclaw_compaction(task_id: str) -> None:
         return
     logger.info('[%s] Compaction safeguard configured (reserve=%d keep_recent=%d share=%s)', task_id, OPENCLAW_COMPACTION_RESERVE_TOKENS, OPENCLAW_COMPACTION_KEEP_RECENT_TOKENS, OPENCLAW_COMPACTION_MAX_HISTORY_SHARE)
 
+def build_warmup_script(commands: list[str]) -> str:
+    """Build a bash warmup script wrapping background commands with closed stdio fds."""
+    script_lines = ['#!/usr/bin/env bash', 'set -e']
+    for cmd in commands:
+        if cmd.endswith('&'):
+            bg_part = cmd[:-1].rstrip()
+            script_lines.append(f'{{ {bg_part} ; }} </dev/null >>/tmp/_warmup_bg.log 2>&1 &')
+        else:
+            script_lines.append(cmd)
+    return '\n'.join(script_lines) + '\n'
+
 def run_warmup(task_id: str, warmup: str) -> None:
-    """Execute warmup bash commands line by line inside the container (skip blank lines and comments)."""
+    """Execute warmup bash commands inside the container (skip blank lines and comments)."""
     if not warmup.strip():
         return
     commands = [line.strip() for line in warmup.splitlines() if line.strip() and (not line.strip().startswith('#'))]
     if not commands:
         return
-    logger.info('[%s] Running warmup (%d commands)', task_id, len(commands))
-    for cmd in commands:
-        logger.info('[%s] warmup: %s', task_id, cmd)
-        r = subprocess.run(['docker', 'exec', task_id, '/bin/bash', '-c', cmd], capture_output=True, text=True, timeout=120)
-        if r.returncode != 0:
-            raise RuntimeError(f'Warmup command failed: {cmd!r}\n{r.stderr}')
+    has_background = any((cmd.endswith('&') for cmd in commands))
+    if not has_background:
+        logger.info('[%s] Running warmup (%d commands)', task_id, len(commands))
+        for cmd in commands:
+            logger.info('[%s] warmup: %s', task_id, cmd)
+            r = subprocess.run(['docker', 'exec', task_id, '/bin/bash', '-c', cmd], capture_output=True, text=True, timeout=WARMUP_SCRIPT_TIMEOUT)
+            if r.returncode != 0:
+                raise RuntimeError(f'Warmup command failed: {cmd!r}\n{r.stderr}')
+        return
+    bg_count = sum((1 for c in commands if c.endswith('&')))
+    logger.info('[%s] Running warmup script (%d commands, %d background)', task_id, len(commands), bg_count)
+    script = build_warmup_script(commands)
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.sh', delete=False) as tmp_file:
+        tmp_file.write(script)
+        tmp_script_path = tmp_file.name
+    try:
+        cp_r = subprocess.run(['docker', 'cp', tmp_script_path, f'{task_id}:/tmp/_warmup.sh'], capture_output=True, text=True, timeout=60)
+        if cp_r.returncode != 0:
+            raise RuntimeError(f'Failed to copy warmup script into container:\n{cp_r.stderr}')
+    finally:
+        Path(tmp_script_path).unlink(missing_ok=True)
+    r = subprocess.run(['docker', 'exec', task_id, 'bash', '/tmp/_warmup.sh'], capture_output=True, text=True, timeout=WARMUP_SCRIPT_TIMEOUT)
+    if r.returncode != 0:
+        raise RuntimeError(f'Warmup script failed (rc={r.returncode}):\nstdout: {r.stdout}\nstderr: {r.stderr}')
 
 def run_background(task_id: str, bash_cmd: str, log_path: Path) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)

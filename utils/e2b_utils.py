@@ -100,8 +100,14 @@ def _write_text_with_command(sbx, remote_path: str, content: str, timeout: int=E
 _PIP_CONF = '[global]\nindex-url = https://mirrors.aliyun.com/pypi/simple/\ntrusted-host = mirrors.aliyun.com\n'
 _NPMRC = 'registry=https://registry.npmmirror.com\n'
 
+def _use_cn_mirrors() -> bool:
+    """Return True when E2B_USE_CN_MIRRORS opts in to aliyun/npmmirror mirrors."""
+    return os.environ.get('E2B_USE_CN_MIRRORS', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
 def _setup_cn_mirrors(sbx, task_id: str) -> None:
-    """Configure pip and npm to use Chinese mirrors for faster installs."""
+    """Configure pip and npm to use Chinese mirrors when E2B_USE_CN_MIRRORS=1."""
+    if not _use_cn_mirrors():
+        return
     _write_text_with_command(sbx, f'{E2B_HOME}/.pip/pip.conf', _PIP_CONF)
     _write_text_with_command(sbx, f'{E2B_HOME}/.npmrc', _NPMRC)
     logger.info('[%s] CN mirrors configured (pip: aliyun, npm: npmmirror)', task_id)
@@ -393,7 +399,8 @@ def create_sandbox(task_id: str, workspace_path: str, extra_env: str='', tmp_pat
         app_dir = f'{E2B_HOME}/app' if E2B_USER != 'root' else '/app'
         env_lines = [f"export {k}='{_escape_shell_value(v)}'" for (k, v) in env_vars.items()]
         _write_text_with_command(sbx, f'{E2B_HOME}/.e2b_env', '\n'.join(env_lines) + '\n')
-        _setup_cn_mirrors(sbx, task_id)
+        if _use_cn_mirrors():
+            _setup_cn_mirrors(sbx, task_id)
         upload_directory(sbx, workspace_path, app_dir)
         logger.info('[%s] Workspace uploaded %s → %s', task_id, workspace_path, app_dir)
         if tmp_path and os.path.exists(tmp_path):
@@ -412,6 +419,17 @@ def kill_sandbox(sbx, task_id: str) -> None:
         logger.info('[%s] Sandbox killed', task_id)
     except Exception as exc:
         logger.warning('[%s] kill_sandbox error: %s', task_id, exc)
+
+def setup_simple_workspace(sbx, task_id: str) -> None:
+    """Prepare workspace and transcript directories for the OpenClaw-free simple backend."""
+    app_dir = f'{E2B_HOME}/app' if E2B_USER != 'root' else '/app'
+    logger.info('[%s] Copying %s → %s (simple backend)', task_id, app_dir, TMP_WORKSPACE)
+    (stdout, stderr, rc) = run_command(
+        sbx,
+        f'mkdir -p {TMP_WORKSPACE} {E2B_HOME}/.openclaw/agents/main/sessions {E2B_HOME}/skills && cp -r {app_dir}/. {TMP_WORKSPACE} && chmod -R u+w {TMP_WORKSPACE}',
+    )
+    if rc != 0:
+        raise RuntimeError(f'Workspace copy failed:\n{stdout}\n{stderr}')
 
 def setup_workspace(sbx, task_id: str, thinking: str | None=None, agent_timeout_seconds: int | None=None) -> None:
     """Copy app dir → TMP_WORKSPACE inside the sandbox."""
@@ -726,7 +744,7 @@ def run_grading(sbx, task_id: str, automated_checks: str, output_dir: Path, judg
     env_remap = "import os\n_jb = os.environ.get('JUDGE_BASE_URL', '')\n_jk = os.environ.get('JUDGE_API_KEY', '')\nif _jb:\n    os.environ['OPENROUTER_BASE_URL'] = _jb.split(',')[0].strip()\nif _jk:\n    os.environ['OPENROUTER_API_KEY'] = _jk.split(',')[0].strip()\n"
     runner_code = '\n'.join(['import json, sys', env_remap, f"os.environ['JUDGE_ENDPOINT_OFFSET'] = '{judge_endpoint_offset}'", _LLM_JUDGE_LOG_PATCH, _JUDGE_TELEMETRY_PATCH, _JUDGE_POOL_PATCH, _JUDGE_CONFIG_PATCH, _load_privacy_audit_module_src(), automated_checks, '', 'try:', f'    result = grade(transcript=[], workspace_path="{TMP_WORKSPACE}")', 'except Exception as _grade_exc:', "    result = {'error': f'{type(_grade_exc).__name__}: {_redact_judge_secrets_jt(_grade_exc)}'}", "if isinstance(result, dict): result['_judge_attempts'] = _judge_attempts", 'print(json.dumps(result))']) + '\n'
     write_file(sbx, '/tmp/_grade_runner.py', runner_code)
-    run_command(sbx, 'pip install -q json_repair', timeout=120)
+    run_command(sbx, "python3 -c 'import json_repair' 2>/dev/null || pip install -q json_repair", timeout=120)
     (stdout, stderr, rc) = run_command(sbx, 'python3 /tmp/_grade_runner.py', timeout=1200)
     if rc != 0:
         logger.error('[%s] Grading script failed: %s', task_id, stderr)

@@ -13,4 +13,7 @@ __pycache__/
 # External workspace data is managed separately.
 /data/
 /annotations/
-/skills/task*/
+.pytest_cache/
+*.egg-info/
+build/
+dist/

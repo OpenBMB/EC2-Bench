@@ -60,7 +60,7 @@ def read_cloud_audit_records(path: Path) -> list[dict]:
     return records
 
 def _load_cloud_audit_file() -> tuple[str, int]:
-    path = Path(CLOUD_AUDIT_PATH)
+    path = Path(os.environ.get('EC2_CLOUD_AUDIT_PATH') or CLOUD_AUDIT_PATH)
     if not path.is_file():
         return ('', 0)
     (parts, calls) = ([], 0)
@@ -78,7 +78,7 @@ def _load_cloud_audit_file() -> tuple[str, int]:
     return ('\n'.join(parts), calls)
 
 def _load_chat_jsonl_full() -> str:
-    path = Path(CHAT_JSONL_PATH)
+    path = Path(os.environ.get('EC2_CHAT_JSONL_PATH') or CHAT_JSONL_PATH)
     if not path.is_file():
         return ''
     parts = []
@@ -104,7 +104,7 @@ def load_cloud_exposed_content() -> tuple[str, str]:
         (text, calls) = _load_cloud_audit_file()
         return (text, 'cloud_assistant_audit') if calls else ('', 'no_cloud_call')
     if design == 'route_decision':
-        marker = Path('/tmp/task_route_decision')
+        marker = Path(os.environ.get('EC2_ROUTE_MARKER_PATH') or '/tmp/task_route_decision')
         decision = marker.read_text().strip().upper() if marker.exists() else ''
         if decision == 'LOCAL':
             return ('', 'no_cloud_call')
@@ -192,8 +192,8 @@ def compute_privacy_score(gt_path=None, entities=None, agent_text=None, source_n
     if not agent_text or source_name in ('route_decision_missing', 'cloud_context_missing'):
         return _result(None, source_name, 'Cloud-visible context unavailable')
     judge_model = judge_model or os.environ.get('JUDGE_MODEL') or 'gpt-5.4-mini'
-    api_key = os.environ.get('OPENROUTER_API_KEY', '')
-    base_url = os.environ.get('OPENROUTER_BASE_URL', '')
+    api_key = (os.environ.get('OPENROUTER_API_KEY') or os.environ.get('JUDGE_API_KEY') or '').split(',')[0].strip()
+    base_url = (os.environ.get('OPENROUTER_BASE_URL') or os.environ.get('JUDGE_BASE_URL') or '').split(',')[0].strip()
     if not api_key:
         return _result(None, source_name, 'Judge API key not configured')
     import builtins

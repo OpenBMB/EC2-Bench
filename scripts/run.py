@@ -8,6 +8,13 @@ import subprocess
 import sys
 ROOT = Path(__file__).resolve().parents[1]
 
+def resolve_skills_dir(data_root: Path, repo_root: Path=ROOT) -> Path:
+    """Return ``data_root/skills`` when present, else fall back to ``repo_root/skills``."""
+    skills_dir = data_root / 'skills'
+    if skills_dir.is_dir():
+        return skills_dir
+    return repo_root / 'skills'
+
 def main():
     from dotenv import load_dotenv
     load_dotenv(ROOT / '.env')
@@ -17,21 +24,33 @@ def main():
     p.add_argument('--data-root', type=Path, help='External dataset containing tasks/, workspace/ and optional skills/')
     p.add_argument('--category', default='EC2Bench')
     p.add_argument('--query-router-table', type=Path)
-    p.add_argument('--runtime', choices=['e2b', 'docker'], default='e2b')
+    p.add_argument('--backend', choices=['openclaw', 'simple'], default='openclaw')
+    p.add_argument('--runtime', choices=['docker', 'e2b', 'local'], default='docker')
     p.add_argument('--edge-model', default='edge/Qwen/Qwen3.5-9B')
     p.add_argument('--cloud-model', default='cloud/GLM-5.3')
-    p.add_argument('--models-config', type=Path, default=ROOT / 'configs/models.example.json')
+    p.add_argument('--models-config', type=Path, default=None)
+    p.add_argument('--warmup-seconds', type=float, default=0.0)
     p.add_argument('--repeat', type=int, default=3)
     p.add_argument('--parallel', type=int, default=1)
     p.add_argument('--limit', type=int, default=0)
     p.add_argument('--task-filter')
     p.add_argument('--output-dir', type=Path)
+    p.add_argument('--mock', action='store_true', help='Use deterministic zero-cost mock LLM (--backend simple only)')
     p.add_argument('--dry-run', action='store_true')
     (a, extra) = p.parse_known_args()
     if a.repeat < 1 or a.parallel < 1 or a.limit < 0:
         p.error('repeat/parallel must be positive and limit nonnegative')
+    if a.runtime == 'local' and a.backend != 'simple':
+        p.error('--runtime local requires --backend simple')
+    if a.mock and a.backend != 'simple':
+        p.error('--mock requires --backend simple')
     s = strategies[a.strategy]
-    cmd = [sys.executable, str(ROOT / 'eval/run_batch.py'), '--category', a.category, '--run-mode', s['run_mode'], '--runtime', a.runtime, '--models-config', str(a.models_config.resolve()), '--repeat', str(a.repeat), '--parallel', str(a.parallel), '--output-dir', str((a.output_dir or ROOT / 'output' / a.strategy).resolve())]
+    models_cfg = a.models_config
+    if models_cfg is None and (not a.mock) and (not os.environ.get('EDGE_BASE_URL') and not os.environ.get('CLOUD_BASE_URL')):
+        models_cfg = ROOT / 'configs/models.example.json'
+    cmd = [sys.executable, str(ROOT / 'eval/run_batch.py'), '--category', a.category, '--run-mode', s['run_mode'], '--backend', a.backend, '--runtime', a.runtime, '--warmup-seconds', str(a.warmup_seconds), '--repeat', str(a.repeat), '--parallel', str(a.parallel), '--output-dir', str((a.output_dir or ROOT / 'output' / a.strategy).resolve())]
+    if models_cfg is not None:
+        cmd += ['--models-config', str(models_cfg.resolve())]
     if a.strategy != 'cloud-only':
         cmd += ['--edge-model', a.edge_model]
     if a.strategy != 'local-only':
@@ -43,13 +62,19 @@ def main():
         cmd += ['--limit', str(a.limit)]
     if a.task_filter:
         cmd += ['--task-filter', a.task_filter]
+    if a.mock:
+        cmd += ['--mock']
     cmd += extra
     if a.dry_run:
         print(shlex.join(cmd), flush=True)
         return
     if a.data_root is None:
-        p.error('Supply --data-root PATH; this repository contains code only')
-    data_root = a.data_root.expanduser().resolve()
+        if a.mock and a.backend == 'simple':
+            data_root = ROOT
+        else:
+            p.error('Supply --data-root PATH; this repository contains code only')
+    else:
+        data_root = a.data_root.expanduser().resolve()
     if not data_root.is_dir():
         p.error('External data root must be an existing directory')
     tasks_dir = data_root / 'tasks'
@@ -66,10 +91,13 @@ def main():
                 p.error('Set GLIMPSE_ENTROPY_THRESHOLD when overriding GLIMPSE_TOP_K')
             threshold = routing['entropy_thresholds'].get(a.edge_model.rsplit('/', 1)[-1])
             if threshold is None:
-                p.error('Set GLIMPSE_ENTROPY_THRESHOLD for this edge model')
+                if a.mock:
+                    threshold = 2.0043
+                else:
+                    p.error('Set GLIMPSE_ENTROPY_THRESHOLD for this edge model')
             env['GLIMPSE_ENTROPY_THRESHOLD'] = str(threshold)
         env.setdefault('GLIMPSE_TOP_K', top_k)
-    env.setdefault('ACEBENCH_SKILLS_PATH', str(data_root / 'skills'))
+    env.setdefault('ACEBENCH_SKILLS_PATH', str(resolve_skills_dir(data_root, ROOT)))
     print(shlex.join(cmd), flush=True)
     result = subprocess.run(cmd, cwd=ROOT, env=env)
     raise SystemExit(result.returncode)

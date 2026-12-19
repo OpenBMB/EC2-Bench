@@ -195,7 +195,7 @@ def run_grading(task_id: str, automated_checks: str, output_dir: Path, judge_end
         if r.returncode != 0:
             logger.error('[%s] docker cp failed: %s', task_id, r.stderr)
             return {'error': f'docker cp failed: {r.stderr}'}
-        subprocess.run(['docker', 'exec', task_id, 'pip', 'install', '-q', 'json_repair'], capture_output=True, text=True, timeout=30)
+        subprocess.run(['docker', 'exec', task_id, '/bin/bash', '-c', "python3 -c 'import json_repair' 2>/dev/null || pip install -q json_repair"], capture_output=True, text=True, timeout=30)
         r = subprocess.run(['docker', 'exec', task_id, 'python3', '/tmp/_grade_runner.py'], capture_output=True, text=True, timeout=1200)
         if r.returncode != 0:
             logger.error('[%s] Grading script execution failed: %s', task_id, r.stderr)

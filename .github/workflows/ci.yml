@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install lightweight test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest PyYAML python-dotenv
+
+      - name: Run EC2-Bench unit and 6-mode mock tests
+        run: pytest -v tests/
+
+      - name: Smoke-check CLI entry points
+        run: |
+          python -m simple_agent.cli --help
+          python scripts/run.py local-only --dry-run
+          python scripts/run.py advisory --backend simple --runtime local --mock --task-filter '^EC2Bench_task_28_' --repeat 1 --dry-run
