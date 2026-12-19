@@ -69,6 +69,14 @@ def _parse_task_markdown_stdlib(task_file: Path) -> dict[str, Any]:
     }
 
 
+def _safe_is_dir(path: Path) -> bool:
+    """Return True if ``path`` is an accessible directory; ignore PermissionError on e.g. /root."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def _strip_provider_prefix(model_ref: str) -> str:
     """Turn ``edge/Qwen/Qwen3.5-9B`` -> ``Qwen/Qwen3.5-9B`` when prefixed with edge/ or cloud/."""
     for prefix in ("edge/", "cloud/"):
@@ -159,14 +167,14 @@ def main(argv: list[str] | None = None) -> int:
 
     workspace = args.workspace
     if workspace is None:
-        workspace = Path("/tmp_workspace") if Path("/tmp_workspace").is_dir() else Path.cwd() / "simple_workspace"
+        workspace = Path("/tmp_workspace") if _safe_is_dir(Path("/tmp_workspace")) else Path.cwd() / "simple_workspace"
 
     skills_dir = args.skills_dir
     if skills_dir is None:
         repo_skills = Path(__file__).resolve().parents[1] / "skills"
-        if Path("/root/skills").is_dir():
+        if _safe_is_dir(Path("/root/skills")):
             skills_dir = Path("/root/skills")
-        elif repo_skills.is_dir():
+        elif _safe_is_dir(repo_skills):
             skills_dir = repo_skills
 
     out_dir = args.output_dir

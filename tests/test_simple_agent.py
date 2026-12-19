@@ -546,3 +546,18 @@ def test_mode_aliases() -> None:
     assert normalize_mode("delegation") == "agentic_executor_router"
     assert normalize_mode("advisory") == "agentic-advisor"
     assert set(VALID_MODES) == set(privacy_audit.VALID_MODES)
+
+
+def test_cli_safe_is_dir_handles_linux_root_permission_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from simple_agent import cli as simple_cli
+
+    orig_is_dir = Path.is_dir
+
+    def guarded_is_dir(self: Path) -> bool:
+        if str(self).startswith("/root"):
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", guarded_is_dir)
+    assert simple_cli._safe_is_dir(Path("/root/skills")) is False
+    assert simple_cli._safe_is_dir(tmp_path) is True
