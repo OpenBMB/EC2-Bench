@@ -38,6 +38,17 @@ ec2-simple-agent = "simple_agent.cli:main"
 where = ["."]
 include = ["simple_agent*", "utils*", "eval*", "config*"]
 
+[tool.setuptools.package-data]
+# Only ship public benchmark policies, never local provider configuration.
+configs = [
+    "metrics.json",
+    "models.example.json",
+    "per_step_thresholds.json",
+    "prompts.json",
+    "query_router_routes.json",
+    "strategies.json",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
