@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from utils.query_router import DEFAULT_ROUTE_TABLE
+
 from simple_agent.llm import MockLLMClient, OpenAICompatClient
 from simple_agent.loop import AgentConfig, MODE_ALIASES, SimpleAgentLoop, normalize_mode
 
@@ -119,7 +121,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cloud-api-key", default=os.environ.get("CLOUD_API_KEY", ""))
     p.add_argument("--cloud-model", default=os.environ.get("CLOUD_MODEL", ""))
 
-    p.add_argument("--query-router-table", type=Path, default=None)
+    p.add_argument(
+        "--query-router-table", type=Path, default=os.environ.get("QUERY_ROUTER_TABLE") or DEFAULT_ROUTE_TABLE,
+        help="Offline task route table (defaults to QUERY_ROUTER_TABLE, then the bundled policy).",
+    )
     p.add_argument("--entropy-threshold", type=float, default=None)
     p.add_argument("--glimpse-top-k", type=int, default=None)
     p.add_argument("--max-steps", type=int, default=40)
