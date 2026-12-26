@@ -279,3 +279,36 @@ def test_non_executable_repo_files() -> None:
     for rel in (".gitignore", "LICENSE", "requirements.txt", "README.md"):
         mode = stat.S_IMODE((ROOT / rel).stat().st_mode)
         assert (mode & 0o111) == 0, f"{rel} should not have executable permissions (got {oct(mode)})"
+
+
+def test_same_minute_batches_keep_independent_artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A local-only run must not inherit an earlier advisory run's cloud audit."""
+    from datetime import datetime
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 2, 3, 4, tzinfo=tz)
+
+    monkeypatch.setattr(run_batch, "datetime", FixedClock)
+    monkeypatch.setattr(run_batch, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(run_batch, "SUMMARY_OUTPUT_DIR", tmp_path)
+    monkeypatch.setenv("EDGE_CLOUD_MODE", "")
+    monkeypatch.setenv("PRIVACY_JUDGE", "")
+    monkeypatch.setenv("LOG_VERBOSITY", "compact")
+    task = ROOT / "tasks/EC2Bench/EC2Bench_task_28_spreadsheet_summary.md"
+    common = ["run_batch.py", "--task", str(task), "--backend", "simple", "--runtime", "local",
+              "--mock", "--output-dir", str(tmp_path), "--edge-model", "edge/mock-edge"]
+    monkeypatch.setattr(sys, "argv", common + ["--run-mode", "agentic-advisor", "--cloud-model", "cloud/GLM-5.3"])
+    run_batch.main()
+    first, = tmp_path.iterdir()
+    first_command = (first / "run_command.json").read_bytes()
+    first_summary, = first.glob("0_summary_*.json")
+    assert json.loads(first_summary.read_text(encoding="utf-8"))["unified_metrics"]["cloud_usage"]["calls"] > 0
+
+    monkeypatch.setattr(sys, "argv", common + ["--run-mode", "local-only"])
+    run_batch.main()
+    second, = set(tmp_path.iterdir()) - {first}
+    assert (first / "run_command.json").read_bytes() == first_command
+    second_summary, = second.glob("0_summary_*.json")
+    assert json.loads(second_summary.read_text(encoding="utf-8"))["unified_metrics"]["cloud_usage"] is None
