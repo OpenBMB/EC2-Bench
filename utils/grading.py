@@ -96,9 +96,22 @@ def _attach_resource_metrics(summary: dict, model_name: str, repeat: int=1, *, e
     privacy_results = [(result.get('scores') or {}).get('privacy_score') for result in source_results if 'privacy_score' in (result.get('scores') or {})]
     privacy_scored = sum(isinstance(value, (int, float)) and math.isfinite(value) for value in privacy_results)
     summary['privacy_coverage'] = {'reported_runs': len(privacy_results), 'scored_runs': privacy_scored, 'unscored_runs': len(privacy_results) - privacy_scored}
-    missing_usage = sum((result.get('cloud_usage') or {}).get('missing_usage_requests', 0) for result in source_results)
+    # Only fully cloud-routed chats use the transcript for cloud accounting.
+    # Step routers record the same cloud call in both chat and audit logs.
+    source = cloud.get('source')
+    missing_usage = incomplete = 0
+    for result in source_results:
+        cloud_chat = source == 'cloud_only_chat' or (source == 'task_route' and result.get('task_route') == 'CLOUD')
+        record = result.get('usage' if cloud_chat else 'cloud_usage') or {}
+        missing_usage += record.get('missing_usage_requests', 0)
+        incomplete += bool(result.get('incomplete_cloud_usage') or (cloud_chat and record.get('incomplete_transcript')))
     observed_cost = cloud_cost
-    if missing_usage:
+    if incomplete:
+        summary['incomplete_cloud_usage_runs'] = incomplete
+        summary['_routing_note'] = 'Incomplete cloud accounting. Unattributed transcripts are excluded from edge and cloud totals.'
+        if 'note' in edge_total and not cloud_only:
+            edge_total['note'] = summary['_routing_note']
+    if missing_usage or incomplete:
         cloud_cost = None
     if cloud:
         cloud_total['total_cost_usd'] = cloud_cost
@@ -438,13 +451,15 @@ def extract_usage_from_jsonl(jsonl_path: Path, model_name: str='') -> dict:
         return totals
     pricing = _match_pricing(model_name) if model_name else None
     estimated_cost = 0.0
-    for line in jsonl_path.read_text(encoding='utf-8').splitlines():
+    # A torn UTF-8 sequence in the last record must not discard earlier usage.
+    for line in jsonl_path.read_bytes().splitlines():
         line = line.strip()
         if not line:
             continue
         try:
             entry = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            totals['incomplete_transcript'] = True
             continue
         if entry.get('type') != 'message':
             continue
@@ -453,6 +468,8 @@ def extract_usage_from_jsonl(jsonl_path: Path, model_name: str='') -> dict:
             continue
         totals['request_count'] += 1
         usage = msg.get('usage', {})
+        if msg.get('usage_recorded') is False:
+            totals['missing_usage_requests'] = totals.get('missing_usage_requests', 0) + 1
         raw_input = usage.get('input', 0)
         cache_read = usage.get('cacheRead', 0)
         cache_write = usage.get('cacheWrite', 0)
