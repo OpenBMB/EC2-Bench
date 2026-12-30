@@ -561,3 +561,29 @@ def test_cli_safe_is_dir_handles_linux_root_permission_error(monkeypatch: pytest
     monkeypatch.setattr(Path, "is_dir", guarded_is_dir)
     assert simple_cli._safe_is_dir(Path("/root/skills")) is False
     assert simple_cli._safe_is_dir(tmp_path) is True
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_route", "uses_classifier"),
+    [("bundled", "CLOUD", False), ("environment", "LOCAL", False),
+     ("explicit", "CLOUD", False), ("adhoc", "LOCAL", True)],
+)
+def test_standalone_query_routing(tmp_path, monkeypatch, source, expected_route, uses_classifier):
+    from simple_agent.cli import main
+
+    task_id = "EC2Bench_task_104_paper_affiliation_search"
+    task_file = ROOT / "tasks" / "EC2Bench" / f"{task_id}.md"
+    monkeypatch.delenv("QUERY_ROUTER_TABLE", raising=False)
+    src = ["--task-file", str(task_file)] if source != "adhoc" else ["--prompt", "Write summary.md"]
+    if source in {"environment", "explicit"}:
+        custom = tmp_path / "routes.json"
+        custom.write_text(json.dumps({"routes": {task_id: {"decision": "LOCAL"}}}), encoding="utf-8")
+        monkeypatch.setenv("QUERY_ROUTER_TABLE", str(custom))
+    if source == "explicit":
+        src += ["--query-router-table", str(ROOT / "configs" / "query_router_routes.json")]
+    out = tmp_path / "out"
+    assert main(["--mode", "query-routing", "--mock", "--workspace", str(tmp_path / "ws"),
+                 "--output-dir", str(out), *src]) == 0
+    audit = json.loads((out / "router_usage.json").read_text(encoding="utf-8"))
+    assert audit["decision"] == expected_route
+    assert (audit["router"] == "edge-llm-query-router") == uses_classifier
