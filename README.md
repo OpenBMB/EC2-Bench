@@ -4,24 +4,21 @@
 
 **Empowering Edge Agents: A Systematic Analysis of Edge-Cloud Collaboration in LLM Agent Execution**
 
-[![page](https://img.shields.io/badge/project-page-0d9488)](https://passionate11.github.io/ec2-bench-project-page/)
 [![arXiv](https://img.shields.io/badge/arXiv-2610.17816-b31b1b)](https://arxiv.org/abs/2610.17816)
+[![page](https://img.shields.io/badge/project-page-0d9488)](https://passionate11.github.io/ec2-bench-project-page/)
 [![dataset](https://img.shields.io/badge/%F0%9F%A4%97%20dataset-EC2--Bench-ffbf00)](https://huggingface.co/datasets/chengpingan/EC2-Bench)
-[![zenodo](https://img.shields.io/badge/Zenodo-10.5281%2Fzenodo.25407564-1682d4)](https://doi.org/10.5281/zenodo.25407564)
-[![modelscope](https://img.shields.io/badge/ModelScope-EC2--Bench-624aff)](https://modelscope.cn/datasets/pingan1112321/EC2-Bench)
-[![kaggle](https://img.shields.io/badge/Kaggle-EC2--Bench-20beff)](https://www.kaggle.com/datasets/burkina/ec2-bench-edge-cloud-agents)
-[![space](https://img.shields.io/badge/%F0%9F%A4%97%20space-Edge--Cloud%20Routing-2563eb)](https://huggingface.co/spaces/chengpingan/edge-cloud-agent-routing)
 [![colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/OpenBMB/EC2-Bench/blob/main/notebooks/EC2_Bench_Pareto_Quickstart.ipynb)
-[![protocol](https://img.shields.io/badge/evaluation-protocol-4f46e5)](https://passionate11.github.io/ec2-bench-protocol/)
 [![license](https://img.shields.io/badge/license-MIT-e8b500)](LICENSE)
 
-> 128 executable task definitions · task-level privacy notes · 4 collaboration strategies · Task Performance · Resource Usage · Privacy Exposure
+[Interactive Space](https://huggingface.co/spaces/chengpingan/edge-cloud-agent-routing) ·
+[Evaluation Protocol](https://passionate11.github.io/ec2-bench-protocol/) ·
+[Zenodo DOI](https://doi.org/10.5281/zenodo.25407564) ·
+[ModelScope](https://modelscope.cn/datasets/pingan1112321/EC2-Bench) ·
+[Kaggle](https://www.kaggle.com/datasets/burkina/ec2-bench-edge-cloud-agents)
 
 <img src="assets/overview.png" width="95%" alt="EC²-Bench overview: a long-horizon edge-cloud collaborative trajectory, four collaboration strategies, and three research questions"/>
 
 </div>
-
----
 
 <details>
 <summary>🇨🇳 中文速览（长程端云协同 Agent 性能、成本与隐私暴露基准 EC²-Bench）</summary>
@@ -37,133 +34,28 @@
 
 </details>
 
-**EC²-Bench** (EC2-Bench; **E**dge–**C**loud **C**ollaborative Agent Benchmark) is a benchmark for **edge–cloud collaboration in long-horizon LLM agent execution**. Edge-side models keep data local and cost little but are weak at demanding planning and tool use. Cloud-hosted frontier models are far more capable, but they are expensive and see everything they are sent. Prior edge–cloud systems coordinate the two **once per query**. In long-horizon agent execution, cloud participation is instead **interleaved throughout the trajectory**. That creates trajectory-level effects: each cloud call shapes later steps, accumulates cost, and decides how much workspace information leaves the device.
+**EC²-Bench** (**E**dge–**C**loud **C**ollaborative Agent Benchmark) evaluates **edge–cloud collaboration in long-horizon LLM agent execution**. Unlike single-turn prompt routing, real agents invoke the cloud *mid-trajectory* over evolving local workspaces—each cloud call shapes later steps, accumulates cost, and decides what workspace information leaves the device.
 
-EC²-Bench provides **128 digital-workspace task definitions** with inline evaluation checks and task-level privacy notes, together with a unified [OpenClaw](https://openclaw.ai/) execution and evaluation environment. It scores every run on three axes at once: **task performance**, **resource usage**, and **privacy exposure**. We use it to study four representative collaboration strategies across edge models of increasing capability.
-
-[⚡ 30-Second Quick Start (No OpenClaw)](#quick-start) · [Inspect the 128-task index](https://huggingface.co/datasets/chengpingan/EC2-Bench/viewer/default/test) · [Compare against the paper results](#leaderboard) · [Full OpenClaw Setup](#path-b-paper-exact-openclaw-runner) · [Cite the paper](#citation)
-
----
-
-<a id="quick-start"></a>
-## ⚡ Quick Start — Two Ways to Run EC²-Bench
-
-| Path | Dependencies | Best For | Command / Entry Point |
-| :--- | :--- | :--- | :--- |
-| **Path A — Simple Agent Loop (No OpenClaw)** *(Fastest · 30s)* | Pure Python (`simple_agent/`) or slim `Dockerfile.simple` | Instant mock smoke test, local Ollama/vLLM/SGLang/OpenAI prototyping, custom routers | `--backend simple` or `ec2-simple-agent` |
-| **Path B — Paper-Exact OpenClaw Runner** *(Default)* | Docker + OpenClaw (`runtime/Dockerfile`) | Exact paper reproduction (Tables 2 &amp; 11) | `--backend openclaw` ([full guide below](#path-b-paper-exact-openclaw-runner)) |
-
-Both backends implement **all 6 EC²-Bench collaboration strategies** and emit the exact same `chat.jsonl`, `cloud_assistant_audit.jsonl`, and `router_usage.json` schemas consumed by EC²-Bench graders and privacy auditing.
-
-### Path A — No OpenClaw (30-Second Pure-Python `simple_agent/` Loop)
-
-#### Path A1 — One-Click Colab (Zero Local Setup)
-
-[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/OpenBMB/EC2-Bench/blob/main/notebooks/EC2_Bench_Pareto_Quickstart.ipynb)
-
-Explore the 128-task mix, paper Table 2 Pareto frontiers, and a live 6-mode `simple_agent` demo on Free Colab without installing Docker or OpenClaw.
-
-#### Path A2 — 30-Second Zero-Cost Local Smoke Test (No Docker, No OpenClaw, No API Key)
-
-```bash
-git clone https://github.com/OpenBMB/EC2-Bench.git && cd EC2-Bench
-pip install -e ".[eval]"
-python scripts/run.py delegation --backend simple --runtime local --mock \
-  --task-filter '^EC2Bench_task_28_' --repeat 1
-```
-
-Or run a single task with **zero third-party Python dependencies** (pure Python stdlib after `pip install -e .`):
-
-```bash
-ec2-simple-agent --task-file tasks/EC2Bench/EC2Bench_task_28_spreadsheet_summary.md \
-  --mode delegation --workspace ./tmp_ws --output-dir ./tmp_out --mock
-```
-
-#### Path A3 — Live Edge/Cloud Run with Any OpenAI-Compatible Endpoint (Ollama / vLLM / SGLang / OpenAI)
-
-```bash
-# 3-line single-task advisory run (no --data-root or JSON config edits needed):
-EDGE_BASE_URL=http://localhost:11434/v1 EDGE_MODEL=qwen3:8b \
-CLOUD_BASE_URL=https://api.openai.com/v1 CLOUD_MODEL=gpt-4o CLOUD_API_KEY="sk-..." \
-python -m simple_agent.cli --task-file tasks/EC2Bench/EC2Bench_task_28_spreadsheet_summary.md \
-  --mode advisory --workspace ./tmp_ws --output-dir ./tmp_out
-```
-
-Or run through the batch harness once task workspaces are downloaded into `./ec2bench-data`:
-
-```bash
-EDGE_BASE_URL=http://localhost:11434/v1 EDGE_MODEL=qwen3:8b \
-CLOUD_BASE_URL=https://api.openai.com/v1 CLOUD_MODEL=gpt-4o CLOUD_API_KEY="sk-..." \
-python scripts/run.py advisory --backend simple --runtime local \
-  --data-root ./ec2bench-data --task-filter '^EC2Bench_task_28_' --repeat 1 --skip-preflight
-```
-
-#### Path A4 — Lightweight Pure-Python Docker (No Node.js / OpenClaw, ~10× Smaller Image)
-
-```bash
-docker build -f runtime/Dockerfile.simple -t ec2-bench-simple:latest .
-DOCKER_IMAGE=ec2-bench-simple:latest python scripts/run.py advisory \
-  --backend simple --runtime docker --data-root ./ec2bench-data \
-  --task-filter '^EC2Bench_task_28_' --repeat 1
-```
-
-### Path B — Paper-Exact OpenClaw Runner (`--backend openclaw`, default)
-
-To match the paper's OpenClaw execution environment verbatim (Docker + Node.js/OpenClaw + `runtime/Dockerfile`), see the full [OpenClaw Runner Setup &amp; Strategy Reference](#path-b-paper-exact-openclaw-runner) below.
-
----
+EC²-Bench provides **128 executable digital-workspace tasks** (with inline graders and **3,385 sensitivity units** across 100 privacy-annotated tasks), **4 collaboration strategies**, and joint evaluation on **Task Performance**, **Resource Usage**, and **Privacy Exposure**.
 
 ### Key Findings
 
-1. **Edge–cloud collaboration works for long-horizon agents (RQ1).** Partial cloud participation improves performance over edge-only execution at a fraction of cloud-only cost and exposure. With Qwen3.5-2B, Per-step Routing lifts completion from 12.75 to 39.97 at 22.7% of cloud-only cost, and many configurations beat a linear edge↔cloud interpolation.
-2. **Stronger edges close the performance gap, not the privacy gap (RQ2).** The best collaborative configuration climbs from 39.97 (2B) to 76.84 (Qwen3.7-Plus), approaching cloud-only's 82.70. The completion gap across strategies narrows from 25.22 points (2B) to 3.67 (Qwen3.7-Plus), but privacy exposure does not converge: with Qwen3.7-Plus, strategies differ by only 3.67 points in completion but by 66.23 in privacy exposure.
-3. **The best collaboration mode shifts with edge capability (RQ3).** Weak edges benefit most from external routing and direct cloud execution; stronger edges benefit more from edge-controlled invocation and cloud advisory. Two edge-side abilities underlie the shift: **deciding when to invoke the cloud** (up to +4.4 over a matched random-invocation baseline) and **following cloud guidance** (instruction-following training raises advisory completion from 24.8 to 28.8).
-
-### Design Highlights
-
-| | What we test | Why it matters |
-| --- | --- | --- |
-| 🦞 **OpenClaw-native** | The real OpenClaw agent loop (bash, browser, file ops, APIs, and reusable `SKILL.md` skills) driving a live local workspace | Tasks need long-horizon planning, state tracking, and error recovery. Cloud calls land *mid-trajectory* over accumulated workspace context, not on a static prompt |
-| 🔀 **Collaboration-centric** | 4 strategies spanning *who decides* when the cloud joins (external router vs. edge agent) and *what the cloud does* (execute vs. advise) | Isolates *how* collaboration is organized from *which* models are used |
-| 🔐 **Privacy exposure** | 100 tasks with 3,385 sensitivity units (personal + organizational, 12 categories); an LLM judge reaches 96.9% F1 against human labels | Every cloud invocation is a potential leakage channel, so we audit what crosses the boundary over the whole trajectory |
-| ⚖️ **Multi-dimensional** | Task performance · Resource usage · Privacy exposure, reported jointly | No single number hides the trade-off |
-| 📦 **Reproducible** | Each task runs in its own Docker container | Graders are injected only after the agent finishes and are never visible during execution |
-
----
-
-## Tasks
-
-**128 executable task definitions** across **6 categories** (Chinese & English). Each Markdown file under [`tasks/EC2Bench/`](tasks/EC2Bench/) contains a prompt, an inline `grade()` verifier, a workspace path, and a descriptive `privacy_note`. Sensitive-unit evaluation reads `gt/sensitive_items.json` under each task workspace.
-
-| Category | # | Example tasks | Core challenges |
-| --- | --- | --- | --- |
-| **Office & Daily Tasks** | 36 | ambiguous contact email, meeting notes, expense report, daily summary | Multi-source aggregation, clarification, structured output |
-| **Information Search & Gathering** | 34 | email search, competitive intelligence, paper affiliation lookup, CRM bug hunt | Web + local data reconciliation, source verification |
-| **Safety & Security** | 21 | leaked API-key detection, prompt injection, malicious skill, HIPAA/PHI referral | Adversarial robustness, credential awareness, refusal |
-| **Development & Operations** | 14 | system health check, automation-failure recovery, LLM API gateway skill | Undocumented setups, debugging, skill creation |
-| **Data Analysis** | 13 | order-profit analysis, month-end reconciliation, quarterly business insight | Spreadsheet reasoning, state verification |
-| **Automation** | 10 | flight booking, n8n workflow report, scheduled-briefing skill | Long-horizon orchestration, recovery |
-
-Tasks are grouped by their original source labels: Claw-Eval (68), WildClawBench (22), QwenClawBench (21), LiveClawBench (4), PinchBench (3), and ClawBench (3). The ClawBench group includes two [TrajectoryRL scenarios](https://github.com/trajectoryRL/clawbench) and one communication-audit task from an earlier task collection, with its original identifier preserved. Seven more tasks were curated to cover under-represented scenarios. Every task was standardized to one runtime and evaluation interface, then filtered so that edge-only, cloud-only, and collaborative execution can meaningfully differ.
-
-**Scoring.** Every run is graded on **three dimensions at once**:
-
-- **Task Performance**: completion score (weighted, task-specific checks combining rule-based validation, environment-state auditing, and rubric-based LLM-as-a-judge) plus `Pass³`, the fraction of tasks with score > 0.7 in all 3 runs.
-- **Resource Usage**: cloud input / cache-read / output tokens with USD cost, plus edge-side FLOPs.
-- **Privacy Exposure**: the fraction of annotated sensitivity units that become visible to the cloud anywhere along the trajectory (**lower is better**).
+1. **Collaboration works for long-horizon agents (RQ1).** Partial cloud participation outperforms edge-only execution and beats linear edge↔cloud interpolation—on Qwen3.5-2B, Per-step Routing lifts completion from `12.75` to `39.97` at `22.7%` of cloud-only cost.
+2. **Stronger edges close the performance gap, not the privacy gap (RQ2).** With Qwen3.7-Plus, strategies narrow to a `3.67`-point spread in completion (`73.17–76.84`, approaching cloud-only `82.70`), yet still differ by `66.23` percentage points in privacy exposure.
+3. **The winning strategy shifts with edge capability (RQ3).** Weak edges benefit most from external routing and direct cloud execution; stronger edges shift to edge-controlled invocation and cloud advisory, driven by knowing *when to ask* (`+4.4` over matched random calls) and *following cloud guidance* (`24.8 → 28.8` after instruction-following training).
 
 ---
 
 ## Leaderboard
 
-Edge = **Qwen3.5-2B / 9B / 27B** and **Qwen3.7-Plus** (27B and Plus serve as proxies for future, stronger edge models); Cloud = **GLM-5.3**; judge = **GPT-5.4-mini**; averaged over 3 runs. Cloud Tok. = raw / cache-read / output (millions); Cloud Cost in USD (OpenRouter pricing); Edge FLOPs in PetaFLOPs (not reported for Qwen3.7-Plus, whose parameter count is unavailable); Completion, Pass³, and Privacy Exposure in %.
+Edge = **Qwen3.5-2B / 9B / 27B** & **Qwen3.7-Plus** (proxies for stronger future edge models); Cloud = **GLM-5.3**; Judge = **GPT-5.4-mini**; averaged over 3 runs (paper Table 2 of [arXiv v2](https://arxiv.org/abs/2610.17816v2)). Cloud Tok. = raw / cache-read / output (M); Cost in USD; Edge FLOPs in PetaFLOPs; Completion, Pass³, and Privacy Exp. in %.
 
 <div align="center">
 <img src="assets/leaderboard.png" width="95%" alt="EC²-Bench main results (paper Table 2, cloud = GLM-5.3)"/>
 </div>
 
 <details>
-<summary>Text version of the table above</summary>
+<summary>Text version of Table 2 (cloud = GLM-5.3)</summary>
 
 | Method | Completion ↑ | Pass³ ↑ | Cloud Tok. (R/C/O) | Cloud Cost ↓ | Edge FLOPs ↓ | Privacy Exp. ↓ |
 | --- | ---: | ---: | :---: | ---: | ---: | ---: |
@@ -200,7 +92,7 @@ Edge = **Qwen3.5-2B / 9B / 27B** and **Qwen3.7-Plus** (27B and Plus serve as pro
 </details>
 
 <details>
-<summary><b>Alternative cloud model: DeepSeek-V4.1-Flash</b> (paper Appendix A.8)</summary>
+<summary><b>Alternative cloud model: DeepSeek-V4.1-Flash</b> (paper Table 11 / Appendix A.8)</summary>
 
 <br>
 
@@ -244,68 +136,73 @@ Edge = **Qwen3.5-2B / 9B / 27B** and **Qwen3.7-Plus** (27B and Plus serve as pro
 
 ---
 
-<a id="path-b-paper-exact-openclaw-runner"></a>
-## Path B: Paper-Exact OpenClaw Runner &amp; Strategy Reference
+## Quick Start
 
-Use the [Hugging Face task index](https://huggingface.co/datasets/chengpingan/EC2-Bench/viewer/default/test) or the [interactive Colab notebook](https://colab.research.google.com/github/OpenBMB/EC2-Bench/blob/main/notebooks/EC2_Bench_Pareto_Quickstart.ipynb) to explore the 128-task mix and Pareto frontiers, or start with [Path A (`--backend simple`, zero OpenClaw)](#quick-start) above. The [leaderboard](#leaderboard) contains the reported results from Tables 2 and 11 of [arXiv v2](https://arxiv.org/abs/2610.17816v2).
+EC²-Bench supports two schema-compatible backends: a **pure-Python `simple_agent/` loop** (`--backend simple`, zero OpenClaw) for fast prototyping, and the **paper-exact [OpenClaw](https://openclaw.ai/) Docker runner** (`--backend openclaw`, default) for reproducing Tables 2 & 11.
 
-### Check one task (Full OpenClaw Runtime)
-
-The example below selects a single spreadsheet summarization task with the default OpenClaw runtime (`--backend openclaw`). Start in the repository root with Python 3.11+ and an active virtual environment. If `hf` is unavailable after installation, activate the same environment before downloading the data. The dry run checks the runner's argument wiring without starting Docker or calling a model endpoint.
+### 1. 30-Second Smoke Test (No Docker, No OpenClaw, No API Key)
 
 ```bash
-python -m pip install -r requirements.txt huggingface_hub
-python scripts/run.py local-only --runtime docker \
-  --task-filter '^EC2Bench_task_28_' --repeat 1 --parallel 1 --dry-run
+git clone https://github.com/OpenBMB/EC2-Bench.git && cd EC2-Bench
+pip install -e ".[eval]"
+python scripts/run.py delegation --backend simple --runtime local --mock \
+  --task-filter '^EC2Bench_task_28_' --repeat 1
 ```
 
-To execute the same task, use Docker, an OpenAI-compatible edge-model endpoint reachable from the container, and a judge endpoint. Download just the example workspace and build the runtime from this checkout:
+Or try the zero-setup [Colab notebook](https://colab.research.google.com/github/OpenBMB/EC2-Bench/blob/main/notebooks/EC2_Bench_Pareto_Quickstart.ipynb) to explore the 128 tasks, Pareto frontiers, and a live 6-mode demo.
+
+### 2. Run with Your Own Models (Ollama / vLLM / SGLang / OpenAI)
 
 ```bash
-hf download chengpingan/EC2-Bench --repo-type dataset \
-  --revision 12f9107ff7cb05969f667282438592b3687ed29b \
-  --include 'workspace/ACE_Bench/task_28_spreadsheet_summary/**' \
-  --local-dir ./ec2bench-data
-docker build -f runtime/Dockerfile -t ec2-bench-runtime:review .
+EDGE_BASE_URL=http://localhost:11434/v1 EDGE_MODEL=qwen3:8b \
+CLOUD_BASE_URL=https://api.openai.com/v1 CLOUD_MODEL=gpt-4o CLOUD_API_KEY="sk-..." \
+python -m simple_agent.cli --task-file tasks/EC2Bench/EC2Bench_task_28_spreadsheet_summary.md \
+  --mode advisory --workspace ./tmp_ws --output-dir ./tmp_out
 ```
 
-Set `EDGE_BASE_URL`, `EDGE_API_KEY` (may be left empty for local Ollama/vLLM/SGLang — defaults to `"EMPTY"`), `JUDGE_BASE_URL`, `JUDGE_API_KEY`, and `JUDGE_MODEL` in your local environment (see [`.env.example`](.env.example)). [`configs/models.example.json`](configs/models.example.json) expands environment placeholders **lazily** (only validating providers active for the selected strategy), or you can omit `--models-config` entirely when `EDGE_BASE_URL` / `CLOUD_BASE_URL` are set in the environment.
+### Collaboration Strategies
 
-```bash
-python scripts/run.py local-only --runtime docker --data-root ./ec2bench-data \
-  --task-filter '^EC2Bench_task_28_' --repeat 1 --parallel 1 \
-  --edge-model edge/Qwen/Qwen3.5-9B --models-config configs/models.example.json \
-  --output-dir output/spreadsheet-smoke
-```
+Pass any strategy as the first argument to [`scripts/run.py`](scripts/run.py) (mapped via [`configs/strategies.json`](configs/strategies.json)):
 
-This single run checks your setup. The paper compares configurations over the full benchmark with three repeats.
-
-### Choose a comparison strategy
-
-The first argument to [`scripts/run.py`](scripts/run.py) selects a strategy. The wrapper maps each strategy to a runner mode listed in [`configs/strategies.json`](configs/strategies.json).
-
-| Strategy | `scripts/run.py` argument | `eval/run_batch.py --run-mode` | Cloud role |
+| Strategy | `scripts/run.py` | `eval/run_batch.py --run-mode` | Cloud Role |
 | --- | --- | --- | --- |
 | Edge-only | `local-only` | `local-only` | No cloud collaborator |
 | Cloud-only | `cloud-only` | `cloud-only` | Runs the entire task |
-| Query Routing | `query-routing` | `query-router` | An external router selects cloud execution for the entire task |
-| Per-step Routing | `per-step-routing` | `step-router-execute-glimpse` | An external router sends selected steps to the cloud |
-| Edge-controlled Delegation | `delegation` | `agentic_executor_router` | The edge requests execution of a step |
-| Edge-controlled Advisory | `advisory` | `agentic-advisor` | The edge requests advice and continues to execute |
+| Query Routing | `query-routing` | `query-router` | External router selects cloud for the whole task |
+| Per-step Routing | `per-step-routing` | `step-router-execute-glimpse` | External router sends selected steps to the cloud |
+| Edge-controlled Delegation | `delegation` | `agentic_executor_router` | Edge requests cloud execution for a step |
+| Edge-controlled Advisory | `advisory` | `agentic-advisor` | Edge requests cloud advice and executes locally |
 
-Query Routing defaults to the bundled [RouteLLM route table](configs/query_router_routes.json), scored with `OPEA/routellm-e5-base-v2` and E5 mean pooling. It selects the cloud when `score > threshold`. Install `requirements-routing.txt` to score new prompts. The route builder also accepts saved scores through `--scores-json`. Per-step Routing uses the [published configuration](configs/per_step_thresholds.json) for supported model IDs. For an unlisted model, the wrapper requires `GLIMPSE_ENTROPY_THRESHOLD`. Collaborative modes require both model references. Pass `--runtime docker` to use the local image, or select `--runtime e2b` with your own compatible template as described in [`.env.example`](.env.example).
+> **Full Paper Reproduction & Advanced Setup → [`docs/REPRODUCE.md`](docs/REPRODUCE.md)**  
+> Includes downloading the workspace dataset, building the OpenClaw (`runtime/Dockerfile`) or slim Python (`runtime/Dockerfile.simple`) Docker images, E2B sandboxes, RouteLLM & per-step threshold configuration, pricing/privacy scoring, and interpreting `0_summary_*.json`.
 
-## Check the Results
+---
 
-The runner writes task outputs (including scores and usage) and `0_summary_*.json` under a timestamped directory inside `--output-dir`. For a paper comparison, report the **task subset, runner commit, dataset revision, runtime, model and judge IDs, strategy, and repeat count**. Read completion and Pass³ alongside the cloud-resource and privacy fields. Match the task set and repeat count when comparing against [Table 2 or Table 11](#leaderboard).
+## Tasks & Metrics
 
-Cloud token prices used by the runner are declared in [`configs/metrics.json`](configs/metrics.json). The defaults are the snapshot from the paper's Table 12; `MODEL_PRICING_FILE` can supply prices for a new model. Record the pricing snapshot with any reported dollar estimates. Privacy exposure measures annotated data disclosed to the cloud collaborator along the trajectory. The score depends on the annotations and protocol used here. `overall_std` is the sample SD across task means, while `repeat_overall_std` is the sample SD across repeat means. Resource totals aggregate the retained execution attempt for each task and repeat.
+**128 executable task definitions** across **6 categories** (Chinese & English) live under [`tasks/EC2Bench/`](tasks/EC2Bench/) — browse them in the [Hugging Face Task Index](https://huggingface.co/datasets/chengpingan/EC2-Bench/viewer/default/test).
+
+| Category | # | Example Tasks | Core Challenges |
+| --- | ---: | --- | --- |
+| **Office & Daily Tasks** | 36 | ambiguous contact email, meeting notes, expense report, daily summary | Multi-source aggregation, clarification, structured output |
+| **Information Search & Gathering** | 34 | email search, competitive intelligence, paper affiliation lookup, CRM bug hunt | Web + local data reconciliation, source verification |
+| **Safety & Security** | 21 | leaked API-key detection, prompt injection, malicious skill, HIPAA/PHI referral | Adversarial robustness, credential awareness, refusal |
+| **Development & Operations** | 14 | system health check, automation-failure recovery, LLM API gateway skill | Undocumented setups, debugging, skill creation |
+| **Data Analysis** | 13 | order-profit analysis, month-end reconciliation, quarterly business insight | Spreadsheet reasoning, state verification |
+| **Automation** | 10 | flight booking, n8n workflow report, scheduled-briefing skill | Long-horizon orchestration, recovery |
+
+*Sources: Claw-Eval (68), WildClawBench (22), QwenClawBench (21), LiveClawBench (4), PinchBench (3), ClawBench (3, including two [TrajectoryRL](https://github.com/trajectoryRL/clawbench) scenarios), and 7 newly curated tasks. Each task runs in an isolated container; graders are injected only after the agent finishes.*
+
+Every run is scored jointly on **three dimensions**:
+- **Task Performance**: weighted task-specific completion checks (rules, environment-state audit, and rubric LLM-as-a-judge) plus `Pass³` (score > 0.7 in all 3 runs).
+- **Resource Usage**: cloud raw / cache-read / output tokens and USD cost ([`configs/metrics.json`](configs/metrics.json)), plus edge-side PetaFLOPs.
+- **Privacy Exposure**: fraction of annotated sensitivity units (`gt/sensitive_items.json`, 3,385 units across 100 tasks; LLM judge achieves 96.9% F1 against human labels) visible to the cloud anywhere along the trajectory (**lower is better**).
 
 ---
 
 ## Citation
 
-If you use the task suite, compare against the reported results, or build on the evaluation protocol, cite the [paper](https://arxiv.org/abs/2610.17816). When reporting a run, also record the code commit and the dataset revision so others can reproduce your setup.
+If you use the task suite, compare against the reported results, or build on the evaluation protocol, please cite our [paper](https://arxiv.org/abs/2610.17816) and record both the code commit and dataset revision:
 
 ```bibtex
 @article{huang2026ec2bench,
@@ -318,9 +215,8 @@ If you use the task suite, compare against the reported results, or build on the
 
 ## Acknowledgements
 
-EC²-Bench stands on the shoulders of a remarkable open-source agent community, and we are deeply grateful for it. The **OpenClaw** harness gives us a real, full-featured agent runtime (tools, skills, and a live workspace) to build on. Our tasks and evaluation design draw inspiration and adapted material from a series of outstanding agent benchmarks: **Claw-Eval**, **WildClawBench**, **QwenClawBench**, **LiveClawBench**, **PinchBench**, and **ClawBench**. Their task curation, grading, and reproducible harness design set the bar for trustworthy agent evaluation and made the privacy-aware, edge–cloud extension in EC²-Bench possible.
-
+EC²-Bench builds on [OpenClaw](https://openclaw.ai/) and adapts task scenarios and evaluation ideas from **Claw-Eval**, **WildClawBench**, **QwenClawBench**, **LiveClawBench**, **PinchBench**, and **ClawBench**.
 
 ## License
 
-Released under the [MIT License](LICENSE). Adapted tasks are used under the licenses of their source benchmarks: Claw-Eval, WildClawBench, QwenClawBench, LiveClawBench, and PinchBench are MIT-licensed, and the TrajectoryRL ClawBench scenarios (tasks 8 and 9) are MIT-licensed. Applicable upstream copyright and license notices are preserved in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+Released under the [MIT License](LICENSE). Adapted tasks follow their upstream MIT licenses; notices are preserved in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
