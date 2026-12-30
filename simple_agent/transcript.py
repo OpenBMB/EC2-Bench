@@ -86,6 +86,8 @@ class TranscriptWriter:
             "stopReason": "error" if error_message else ("toolUse" if tool_calls else stop_reason),
             "usage": usage_block,
         }
+        if not u.usage_recorded:
+            msg["usage_recorded"] = False
         if model:
             msg["model"] = model
         if error_message:

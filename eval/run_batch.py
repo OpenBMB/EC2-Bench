@@ -210,37 +210,95 @@ def _recover_scores_from_disk(output_dir: Path, batch_timestamp: str, task_id_or
         return None
     return scores
 
-def _try_recover_crashed_result(result: dict, task_id_ori: str, run_idx: int, batch_timestamp: str, not_older_than: float | None=None, model_name: str='') -> bool:
-    """Salvage a crashed rollout's result in place from its on-disk artifacts."""
+def _artifact_versions(directory: Path) -> dict:
+    """Retries reuse the same task directory. Ignore unchanged files from earlier attempts."""
+    versions = {}
+    if directory.is_dir():
+        for name in ('score.json', 'chat.jsonl', 'task_route.json', 'task_route_decision',
+                     'router_usage.json', 'cloud_assistant_audit.jsonl'):
+            try:
+                st = (directory / name).stat()
+            except OSError:
+                continue
+            versions[name] = (st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+    return versions
+
+
+def _updated_artifacts(directory: Path, previous: dict) -> set[str]:
+    return {k for k, v in _artifact_versions(directory).items() if v != previous.get(k)}
+
+
+def _recorded_route(directory: Path, current: set[str]) -> str | None:
+    """Use the recorded decision, never the current routing policy or the model name."""
+    decisions = set()
+    for name in current & {'task_route.json', 'task_route_decision', 'router_usage.json'}:
+        try:
+            raw = (directory / name).read_text(encoding='utf-8')
+            record = {'decision': raw} if name == 'task_route_decision' else json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict):
+            decision = str(record.get('decision', '')).strip().upper()
+            if decision in ('CLOUD', 'LOCAL'):
+                decisions.add(decision)
+    return decisions.pop() if len(decisions) == 1 else None
+
+
+def _try_recover_crashed_result(result: dict, task_id_ori: str, run_idx: int, batch_timestamp: str, not_older_than: float | None=None, model_name: str='', *, edge_cloud_mode: str | None=None, previous: dict | None=None) -> bool:
+    """Recover retained usage independently of whether grading finished. Return score recovery status."""
     if not result.get('error'):
         return False
     if isinstance((result.get('scores') or {}).get('overall_score'), (int, float)):
         return False
-    recovered = _recover_scores_from_disk(OUTPUT_DIR, batch_timestamp, task_id_ori, run_idx, not_older_than=not_older_than)
-    if not recovered:
-        return False
-    logger.warning('[%s] Runner crashed after grading (%s) — recovered overall_score=%s from score.json', task_id_ori, str(result['error'])[:120], recovered.get('overall_score'))
-    result['scores'] = recovered
-    result['_recovered_error'] = result['error']
-    result['_score_recovered_from_disk'] = True
-    result['error'] = None
     out_dir = build_task_output_dir(OUTPUT_DIR, batch_timestamp, task_id_ori, run_idx)
+    current = _updated_artifacts(out_dir, previous or {})
+    recovered = 'score.json' in current and _recover_scores_from_disk(
+        OUTPUT_DIR, batch_timestamp, task_id_ori, run_idx, not_older_than=not_older_than)
+    if recovered:
+        logger.warning('[%s] Runner crashed after grading (%s) — recovered overall_score=%s from score.json', task_id_ori, str(result['error'])[:120], recovered.get('overall_score'))
+        result['scores'] = recovered
+        result['_recovered_error'] = result['error']
+        result['_score_recovered_from_disk'] = True
+        result['error'] = None
+    elif edge_cloud_mode not in ('query-router', 'cloud-only'):
+        return False
     result['output_dir'] = str(out_dir)
+    _restore_attempt_usage(result, out_dir, current, edge_cloud_mode, model_name)
+    return bool(recovered)
+
+
+def _restore_attempt_usage(result: dict, out_dir: Path, current: set[str], edge_cloud_mode: str | None, model_name: str) -> None:
+    if edge_cloud_mode == 'query-router':
+        route = _recorded_route(out_dir, current)
+        if route is None:
+            result['incomplete_cloud_usage'] = 'missing or conflicting query route'
+        else:
+            result['task_route'] = route
     try:
         transcript = out_dir / 'chat.jsonl'
-        if transcript.exists():
+        if 'chat.jsonl' in current:
             usage = extract_usage_from_jsonl(transcript, model_name=model_name)
             usage['elapsed_time'] = 0.0
-            result['usage'] = usage
-        cloud_usage = extract_cloud_usage(out_dir)
-        if cloud_usage:
-            result['cloud_usage'] = cloud_usage
-        probe_usage = extract_probe_usage(out_dir)
-        if probe_usage:
-            result['probe_usage'] = probe_usage
+            # Downstream usage without a route is classified as edge. Keep
+            # unresolved transcripts available without charging either side.
+            if edge_cloud_mode == 'query-router' and not result.get('task_route'):
+                result['unattributed_usage'] = usage
+            else:
+                result['usage'] = usage
+        if edge_cloud_mode not in ('query-router', 'cloud-only') and 'cloud_assistant_audit.jsonl' in current:
+            if cloud_usage := extract_cloud_usage(out_dir):
+                result['cloud_usage'] = cloud_usage
+        if 'router_usage.json' in current:
+            if probe_usage := extract_probe_usage(out_dir):
+                result['probe_usage'] = probe_usage
     except Exception as exc:
-        logger.warning('[%s] usage rebuild after recovery failed: %s', task_id_ori, exc)
-    return True
+        logger.warning('[%s] usage rebuild after recovery failed: %s', result['task_id'], exc)
+    if edge_cloud_mode == 'cloud-only' or result.get('task_route') == 'CLOUD':
+        usage = result.get('usage', {})
+        if usage.get('incomplete_transcript'):
+            result['incomplete_cloud_usage'] = 'malformed transcript'
+        elif not usage.get('request_count'):
+            result['incomplete_cloud_usage'] = 'no recorded cloud response'
 
 def write_run_invocation(output_dir: Path, args: argparse.Namespace, *, batch_timestamp: str | None=None, category: str | None=None, summary_category: str | None=None) -> None:
     """Save the run_batch invocation and command."""
@@ -1364,6 +1422,8 @@ def run_single_task_simple_local(task: dict, model: str, thinking: str | None=No
     output_dir.mkdir(parents=True, exist_ok=True)
     result = {'task_id': task_id, 'scores': {}, 'error': None, 'output_dir': str(output_dir)}
 
+    chat_billed = mode in ('query-router', 'cloud-only')
+    previous = _artifact_versions(output_dir) if chat_billed else {}
     tmp_ws = Path(tempfile.mkdtemp(prefix=f'ec2_simple_{short_task_id}_'))
     elapsed_time = 0.0
     try:
@@ -1415,18 +1475,20 @@ def run_single_task_simple_local(task: dict, model: str, thinking: str | None=No
         shutil.copytree(tmp_ws, ws_out, dirs_exist_ok=True)
     except Exception as exc:
         logger.error('[%s] Simple-local execution error: %s', task_id, exc)
-        result['error'] = str(exc)
+        result['error'] = str(exc) or type(exc).__name__
     finally:
-        transcript_host = output_dir / 'chat.jsonl'
-        usage = extract_usage_from_jsonl(transcript_host, model_name=model) if transcript_host.exists() else {'input_tokens': 0, 'output_tokens': 0, 'cache_read_tokens': 0, 'cache_write_tokens': 0, 'total_tokens': 0, 'cost_usd': 0.0, 'request_count': 0}
+        if chat_billed and result['error']:
+            # A local failure is returned to the retry loop, not raised to the collector.
+            _restore_attempt_usage(result, output_dir, _updated_artifacts(output_dir, previous), mode, model)
+            usage = result.get('usage', result.get('unattributed_usage', {}))
+        else:
+            usage = extract_usage_from_jsonl(output_dir / 'chat.jsonl', model_name=model)
+            result['usage'] = usage
+            if not chat_billed and (cloud_usage := extract_cloud_usage(output_dir)):
+                result['cloud_usage'] = cloud_usage
+            if probe_usage := extract_probe_usage(output_dir):
+                result['probe_usage'] = probe_usage
         usage['elapsed_time'] = round(elapsed_time, 2)
-        result['usage'] = usage
-        cloud_usage = extract_cloud_usage(output_dir)
-        probe_usage = extract_probe_usage(output_dir)
-        if cloud_usage:
-            result['cloud_usage'] = cloud_usage
-        if probe_usage:
-            result['probe_usage'] = probe_usage
         (output_dir / 'usage.json').write_text(json.dumps(usage, indent=2, ensure_ascii=False), encoding='utf-8')
         if not skip_grade and not mock and task.get('automated_checks'):
             logger.warning('[%s] --runtime local skips container-scoped inline grade(); run with --runtime docker for full benchmark grading', task_id)
@@ -2003,6 +2065,8 @@ def main() -> None:
         progress_completed = 0
         progress_score_sum = 0.0
 
+        before_attempt = {}
+
         def _run_task_attempt(attempt_number: int, task: dict, run_idx: int) -> tuple[int, dict]:
             nonlocal progress_completed, progress_score_sum
             cur_run_idx = run_idx
@@ -2013,6 +2077,9 @@ def main() -> None:
             attempt_started = time.perf_counter()
             try:
                 for _try in range(args.max_retries + 1):
+                    if args.parallel > 1:
+                        directory = build_task_output_dir(OUTPUT_DIR, batch_timestamp, task['task_id'], run_idx)
+                        before_attempt[attempt_number] = _artifact_versions(directory)
                     result = run_task_fn(task, args.model, models_config=models_config, thinking=args.thinking, batch_timestamp=batch_timestamp, edge_cloud_mode=args.edge_cloud_mode, cloud_model=args.cloud_model, run_idx=cur_run_idx, query_router_table=args.query_router_table, agent_timeout_seconds=args.agent_timeout_seconds, grading_max_retries=args.grading_max_retries)
                     _err = result.get('error')
                     if not _err or _no_retry(_err) or _try >= args.max_retries:
@@ -2085,8 +2152,11 @@ def main() -> None:
                         except Exception as exc:
                             tid = task['task_id']
                             logger.error('[%s] Thread exception: %s', tid, exc)
-                            result = {'task_id': tid, 'scores': {}, 'error': str(exc)}
-                            _try_recover_crashed_result(result, tid, run_idx, batch_timestamp, model_name=args.model)
+                            result = {'task_id': tid, 'scores': {}, 'error': str(exc) or type(exc).__name__}
+                            if attempt_number in before_attempt:
+                                _try_recover_crashed_result(
+                                    result, tid, run_idx, batch_timestamp, model_name=args.model,
+                                    edge_cloud_mode=args.edge_cloud_mode, previous=before_attempt[attempt_number])
                             run_buckets[run_idx][attempt_number] = result
                             with progress_lock:
                                 progress_completed += 1
