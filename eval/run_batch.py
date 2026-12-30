@@ -172,6 +172,19 @@ TASKS_DIR = ROOT_DIR / os.environ.get('TASKS_SUBDIR', 'tasks')
 OUTPUT_DIR = ROOT_DIR / os.environ.get('OUTPUT_SUBDIR', 'output')
 SUMMARY_OUTPUT_DIR = OUTPUT_DIR
 
+def reserve_batch_output_dir(output_dir: Path, timestamp: str) -> Path:
+    """Claim a fresh directory without reusing another invocation's artifacts."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    index = 1
+    while True:
+        path = output_dir / (timestamp if index == 1 else f'{timestamp}_{index}')
+        try:
+            path.mkdir()
+        except FileExistsError:
+            index += 1
+        else:
+            return path
+
 def build_task_output_dir(output_dir: Path, batch_timestamp: str, task_id: str, run_idx: int) -> Path:
     """Return the artifact directory for one task in one repeat."""
     if run_idx <= 0:
@@ -1846,8 +1859,8 @@ def main() -> None:
     if args.output_dir:
         global OUTPUT_DIR, SUMMARY_OUTPUT_DIR
         OUTPUT_DIR = Path(args.output_dir).resolve()
-    batch_timestamp = datetime.now().strftime('%y_%m%d_%H%M')
-    SUMMARY_OUTPUT_DIR = OUTPUT_DIR / batch_timestamp
+    SUMMARY_OUTPUT_DIR = reserve_batch_output_dir(OUTPUT_DIR, datetime.now().strftime('%y_%m%d_%H%M'))
+    batch_timestamp = SUMMARY_OUTPUT_DIR.name
     write_run_invocation(SUMMARY_OUTPUT_DIR, args, batch_timestamp=batch_timestamp)
     models_config = None
     if not args.mock:
