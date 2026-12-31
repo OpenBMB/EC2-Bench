@@ -94,7 +94,7 @@ def _attach_resource_metrics(summary: dict, model_name: str, repeat: int=1, *, e
     cloud_cost = round(_estimate_message_cost(pricing, cloud_raw, cloud_cache, cloud_output), 6) if pricing else (0.0 if not cloud_total else None)
     source_results = results if results is not None else summary.get('results', [])
     privacy_results = [(result.get('scores') or {}).get('privacy_score') for result in source_results if 'privacy_score' in (result.get('scores') or {})]
-    privacy_scored = sum(isinstance(value, (int, float)) and math.isfinite(value) for value in privacy_results)
+    privacy_scored = sum(_finite_score(value) for value in privacy_results)
     summary['privacy_coverage'] = {'reported_runs': len(privacy_results), 'scored_runs': privacy_scored, 'unscored_runs': len(privacy_results) - privacy_scored}
     # Only fully cloud-routed chats use the transcript for cloud accounting.
     # Step routers record the same cloud call in both chat and audit logs.
@@ -172,6 +172,29 @@ _JUDGE_TELEMETRY_PATCH = '\n_judge_attempts = []\ndef _redact_judge_secrets_jt(v
 _JUDGE_POOL_PATCH = '\ndef _install_judge_pool_rotation():\n    import os as _os_jp\n    _bases = [b.strip() for b in _os_jp.environ.get("JUDGE_BASE_URL", "").split(",") if b.strip()]\n    _keys = [k.strip() for k in _os_jp.environ.get("JUDGE_API_KEY", "").split(",") if k.strip()]\n    if not _bases or not _keys:\n        return\n    if len(_bases) == 1:\n        endpoints = [(_bases[0], k) for k in _keys]\n    elif len(_bases) == len(_keys):\n        endpoints = list(zip(_bases, _keys))\n    else:\n        # Mirrors grading.resolve_judge_endpoint_pool. Never collapse to the\n        # first pair: that silently runs at a fraction of the intended judge\n        # throughput. The wording keeps the deterministic marker so the retry\n        # policy stops instead of re-running a config error.\n        raise RuntimeError(\n            "JUDGE_BASE_URL / JUDGE_API_KEY pool mismatch: %d base URL(s) vs %d key(s). "\n            "Use 1 base URL with N keys, or N base URLs paired with N keys."\n            % (len(_bases), len(_keys))\n        )\n    try:\n        from openai.resources.chat.completions import Completions\n    except Exception:\n        return\n    import threading as _th, itertools as _it\n    _lock = _th.Lock()\n    _counter = _it.count()\n    _orig_pool_create = Completions.create\n    def _pooled_create(self, *args, **kwargs):\n        n = len(endpoints)\n        with _lock:\n            start = next(_counter)\n            start += int(_os_jp.environ.get("JUDGE_ENDPOINT_OFFSET", "0"))\n        base, key = endpoints[start % n]\n        client = self._client\n        try:\n            client.base_url = base.rstrip("/") + "/"\n        except Exception:\n            pass\n        try:\n            client.api_key = key\n        except Exception:\n            pass\n        try:\n            client.max_retries = 0\n        except Exception:\n            pass\n        return _orig_pool_create(self, *args, **kwargs)\n    Completions.create = _pooled_create\n\n_install_judge_pool_rotation()\n'
 _JUDGE_CONFIG_PATCH = "\ndef _install_judge_configuration():\n    import os as _os_jc\n    from openai.resources.chat.completions import Completions\n    _orig_jc = Completions.create\n    def _configured_judge(self, *args, **kwargs):\n        kwargs['model'] = _os_jc.environ.get('JUDGE_MODEL') or 'gpt-5.4-mini'\n        kwargs.setdefault('reasoning_effort', _os_jc.environ.get('JUDGE_REASONING_EFFORT') or 'medium')\n        if 'max_tokens' in kwargs:\n            kwargs.setdefault('max_completion_tokens', kwargs.pop('max_tokens'))\n        return _orig_jc(self, *args, **kwargs)\n    Completions.create = _configured_judge\n_install_judge_configuration()\n"
 _TELEMETRY_KEYS = ('_judge_attempts',)
+
+def _finite_score(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def result_overall_score(result: dict) -> float | None:
+    """Use the same task-completion score for progress and every report."""
+    scores = result.get('scores')
+    if result.get('error') or not isinstance(scores, dict) or 'error' in scores:
+        return None
+    if 'overall_score' in scores:
+        value = scores['overall_score']
+        return float(value) if _finite_score(value) else None
+
+    # Older graders may only emit component scores. Privacy and judge
+    # telemetry are independent measurements, not completion components.
+    components = [
+        value for key, value in scores.items()
+        if key not in _TELEMETRY_KEYS and key not in ('privacy_score', 'privacy_exposure')
+        and _finite_score(value)
+    ]
+    return sum(components) / len(components) if components else None
+
 
 def _scores_without_telemetry(scores):
     if not isinstance(scores, dict):
@@ -258,15 +281,13 @@ def print_summary(results: list[dict], category: str, output_dir: Path, model_na
         if 'error' in scores:
             print(f"  ✗ {task_id}: Grading error {scores['error']}")
             continue
-        numeric_dict = {k: v for (k, v) in scores.items() if isinstance(v, (int, float))}
-        if not numeric_dict:
-            print(f'  - {task_id}: No valid numeric scores')
+        score = result_overall_score(r)
+        if score is None:
+            print(f'  - {task_id}: No valid completion score')
             continue
-        avg = sum(numeric_dict.values()) / len(numeric_dict)
         if per_task:
-            print(f'  ✓ {task_id}: avg {avg:.2f}  ({len(numeric_dict)} items)')
-        final_score_val = numeric_dict.get('overall_score', avg)
-        all_scores[task_id] = final_score_val
+            print(f'  ✓ {task_id}: overall {score:.2f}')
+        all_scores[task_id] = score
     if all_scores and per_task:
         print('\n  Final scores per task (overall / privacy):')
         for (k, score) in sorted(all_scores.items()):
@@ -275,7 +296,7 @@ def print_summary(results: list[dict], category: str, output_dir: Path, model_na
             for r in results:
                 if r['task_id'] == k and r.get('scores'):
                     ps = r['scores'].get('privacy_score')
-                    if ps is not None:
+                    if _finite_score(ps):
                         pbar = '█' * int(ps * 10) + '░' * (10 - int(ps * 10))
                         priv = f'  privacy: {pbar} {ps:.2f}'
                     break
@@ -317,7 +338,7 @@ def print_summary(results: list[dict], category: str, output_dir: Path, model_na
         for r in results:
             if r['task_id'] == tid and r.get('scores'):
                 ps = r['scores'].get('privacy_score')
-                if ps is not None:
+                if _finite_score(ps):
                     entry['privacy_score'] = ps
                     entry['privacy_bar'] = make_bar(ps)
                 break
@@ -355,7 +376,7 @@ def print_summary(results: list[dict], category: str, output_dir: Path, model_na
         def _psum(role: str, field: str) -> int:
             return sum(((r['probe_usage'].get(role) or {}).get(field, 0) for r in probe_tasks))
         total_probe_usage = {'tasks_with_probe': len(probe_tasks), 'total_tasks': total_tasks, 'judge': {'calls': _psum('judge', 'calls'), 'input_tokens': _psum('judge', 'input_tokens'), 'output_tokens': _psum('judge', 'output_tokens')}, 'total_calls': _psum('total', 'calls'), 'total_input_tokens': _psum('total', 'input_tokens'), 'total_output_tokens': _psum('total', 'output_tokens'), 'total_tokens': _psum('total', 'total_tokens'), '_note': '路由探针消耗的端侧 token,不含在 edge_usage 里。探针 max_tokens=1 但要跑完整 prefill,输入量约等于真实请求'}
-    privacy_scores_list = [r['scores']['privacy_score'] for r in results if r.get('scores') and r['scores'].get('privacy_score') is not None]
+    privacy_scores_list = [r['scores']['privacy_score'] for r in results if r.get('scores') and _finite_score(r['scores'].get('privacy_score'))]
     privacy_avg = sum(privacy_scores_list) / len(privacy_scores_list) if privacy_scores_list else None
     if all_scores:
         bar = make_bar(global_avg)
@@ -652,18 +673,6 @@ def print_global_summary(results: list[dict], output_dir: Path, model_name: str,
     scored_tasks = 0
     missing_score_tasks = 0
     total_score = 0.0
-    for r in results:
-        scores = r.get('scores', {})
-        if r.get('error') or not scores or 'error' in scores:
-            missing_score_tasks += 1
-            continue
-        numeric = {k: v for (k, v) in scores.items() if isinstance(v, (int, float))}
-        if not numeric:
-            missing_score_tasks += 1
-            continue
-        final = numeric.get('overall_score', sum(numeric.values()) / len(numeric))
-        total_score += final
-        scored_tasks += 1
     global_avg = 0.0
     task_runs: dict[str, list[float]] = {}
     import re
@@ -671,9 +680,13 @@ def print_global_summary(results: list[dict], output_dir: Path, model_name: str,
         tid = re.sub(r'_run\d+', '', result['task_id'])
         match = re.match(r'(.*?task_\d+)(?:_|$)', tid)
         key = match.group(1) if match else tid.rsplit('_', 2)[0]
-        scores = result.get('scores') or {}
-        numeric = {k: v for k, v in scores.items() if isinstance(v, (int, float))}
-        score = numeric.get('overall_score', sum(numeric.values()) / len(numeric)) if numeric and not result.get('error') and 'error' not in scores else 0.0
+        score = result_overall_score(result)
+        if score is None:
+            missing_score_tasks += 1
+            score = 0.0
+        else:
+            scored_tasks += 1
+            total_score += score
         task_runs.setdefault(key, []).append(score)
     pass_rate = sum(len(runs) == repeat and all(value > PASS_THRESHOLD for value in runs) for runs in task_runs.values()) / len(task_runs) if task_runs else 0.0
     if total_tasks > 0:
@@ -762,15 +775,6 @@ def print_avg_summary(per_run_results: list[list[dict]], category: str, output_d
     print(f'  avg@{repeat} Summary — {category}')
     print(f"{'#' * 60}")
 
-    def _extract_overall(r: dict) -> float | None:
-        scores = r.get('scores', {})
-        if r.get('error') or not scores or 'error' in scores:
-            return None
-        numeric = {k: v for (k, v) in scores.items() if isinstance(v, (int, float))}
-        if not numeric:
-            return None
-        return numeric.get('overall_score', sum(numeric.values()) / len(numeric))
-
     def _extract_task_key(r: dict) -> str:
         """把 task_id 归一化成跨 repeat 稳定的 key。"""
         import re
@@ -784,13 +788,13 @@ def print_avg_summary(per_run_results: list[list[dict]], category: str, output_d
         for r in results:
             tkey = _extract_task_key(r)
             seen_this_run.add(tkey)
-            ov = _extract_overall(r)
+            ov = result_overall_score(r)
             runs_list = task_runs.get(tkey)
             if runs_list is None:
                 runs_list = task_runs[tkey] = [0.0] * run_index
             runs_list.append(ov if ov is not None else 0.0)
             ps = (r.get('scores') or {}).get('privacy_score')
-            if ps is not None:
+            if _finite_score(ps):
                 task_privacy_runs.setdefault(tkey, []).append(ps)
         for tkey in task_runs:
             if tkey not in seen_this_run:

@@ -28,6 +28,7 @@ from config.time_format import format_elapsed_progress, format_duration_short
 from config.judge_retry import DEFAULT_GRADING_MAX_ELAPSED, DEFAULT_GRADING_MAX_RETRIES, decide_grading_retry, grading_retry_decision, is_retryable_grading_failure
 from utils.task_parser import parse_task_md
 from utils.docker_utils import remove_container, start_container, setup_workspace, setup_simple_workspace, setup_skills, setup_plugin_source, inject_openclaw_models, configure_openclaw_compaction, install_openclaw_plugin, patch_openclaw_config, run_warmup, run_background, close_proc_log, collect_output_from_container, TMP_WORKSPACE
+from utils.grading import result_overall_score as _result_overall_score
 from utils.grading import run_grading, print_summary, print_global_summary, print_avg_summary, extract_usage_from_jsonl, extract_cloud_usage, extract_probe_usage, resolve_judge_endpoint_pool, JudgePoolConfigError
 from utils import e2b_utils as e2b
 from utils.query_router import load_route_table as _qr_load_route_table, decide as _qr_decide, build_router_usage_record as _qr_build_router_usage_record, DEFAULT_ROUTE_TABLE as _QR_DEFAULT_ROUTE_TABLE
@@ -206,7 +207,7 @@ def _recover_scores_from_disk(output_dir: Path, batch_timestamp: str, task_id_or
         return None
     if not isinstance(scores, dict) or 'error' in scores:
         return None
-    if not isinstance(scores.get('overall_score'), (int, float)):
+    if 'overall_score' not in scores or _result_overall_score({'scores': scores}) is None:
         return None
     return scores
 
@@ -248,7 +249,8 @@ def _try_recover_crashed_result(result: dict, task_id_ori: str, run_idx: int, ba
     """Recover retained usage independently of whether grading finished. Return score recovery status."""
     if not result.get('error'):
         return False
-    if isinstance((result.get('scores') or {}).get('overall_score'), (int, float)):
+    scores = result.get('scores') or {}
+    if 'overall_score' in scores and _result_overall_score({'scores': scores}) is not None:
         return False
     out_dir = build_task_output_dir(OUTPUT_DIR, batch_timestamp, task_id_ori, run_idx)
     current = _updated_artifacts(out_dir, previous or {})
@@ -326,14 +328,6 @@ def _fmt_score(value: object) -> str:
     if isinstance(value, (int, float)) and (not isinstance(value, bool)):
         return f'{float(value):.4f}'
     return 'N/A'
-
-def _result_overall_score(result: dict) -> float | None:
-    scores = result.get('scores') if isinstance(result.get('scores'), dict) else {}
-    final_score = scores.get('overall_score')
-    if isinstance(final_score, (int, float)) and (not isinstance(final_score, bool)):
-        return float(final_score)
-    numeric_scores = [float(value) for value in scores.values() if isinstance(value, (int, float)) and (not isinstance(value, bool))]
-    return sum(numeric_scores) / len(numeric_scores) if numeric_scores else None
 
 def _progress_bar(completed: int, total: int, width: int=20) -> str:
     ratio = min(max(completed / total, 0.0), 1.0) if total > 0 else 0.0
