@@ -115,6 +115,10 @@ def _query_batches(tmp_path, monkeypatch, graded, partial, fault="result"):
     import sys
     from pathlib import Path
 
+    # Use test-owned input workspaces for both non-mock rollouts.
+    monkeypatch.setenv("EC2_DATA_ROOT", str(tmp_path))
+    for task in ("task_100_automation_failure_recovery", "task_104_paper_affiliation_search"):
+        (tmp_path / "workspace" / "ACE_Bench" / task / "exec").mkdir(parents=True)
     for name in ("OUTPUT_DIR", "SUMMARY_OUTPUT_DIR"):
         monkeypatch.setattr(run_batch, name, tmp_path)
     for key in ("EDGE_BASE_URL", "CLOUD_BASE_URL"):

@@ -1956,16 +1956,32 @@ def main() -> None:
         sys.exit(1)
     if len(judge_pool) > 1:
         logger.info('Judge pool: %d endpoint(s) — grading rotates across them', len(judge_pool))
-    if not args.skip_preflight and not args.mock:
-        preflight_check_endpoints(models_config, run_mode, args.model, args.cloud_model, timeout=args.preflight_timeout)
-    if args.warmup_seconds and args.warmup_seconds > 0 and not args.mock:
-        warmup_edge_endpoint(models_config, run_mode, args.model, args.warmup_seconds, args.parallel, timeout=max(args.preflight_timeout, 30.0))
+    endpoints_ready = False
+
+    def prepare_selected_tasks(selected_tasks: list[dict]) -> None:
+        nonlocal endpoints_ready
+        if args.mock:
+            return  # The documented mock smoke run does not need the external dataset.
+        missing = [task['workspace_path'] for task in selected_tasks if not Path(task['workspace_path']).is_dir()]
+        if missing:
+            parser.error(
+                f'{len(missing)} selected task workspace(s) not found; first: {missing[0]}. '
+                'Download the selected workspaces or narrow --task-filter.'
+            )
+        if not endpoints_ready:
+            if not args.skip_preflight:
+                preflight_check_endpoints(models_config, run_mode, args.model, args.cloud_model, timeout=args.preflight_timeout)
+            if args.warmup_seconds and args.warmup_seconds > 0:
+                warmup_edge_endpoint(models_config, run_mode, args.model, args.warmup_seconds, args.parallel, timeout=max(args.preflight_timeout, 30.0))
+            endpoints_ready = True
+
     if args.task:
         task_file = Path(args.task)
         if not task_file.exists():
             logger.error('File not found: %s', task_file)
             sys.exit(1)
         task = parse_task_md(task_file)
+        prepare_selected_tasks([task])
         logger.info('Single task mode: %s', task['task_id'])
         safe_model_name = re.sub('[^a-zA-Z0-9.\\-_]', '_', args.model)
         ec_summary_tag = _make_ec_tag(args.edge_cloud_mode, args.cloud_model)
@@ -2007,25 +2023,26 @@ def main() -> None:
     all_results: list[dict] = []
     batch_wall_start = time.perf_counter()
     safe_model_name = re.sub('[^a-zA-Z0-9.\\-_]', '_', args.model)
-    for category in categories:
+    def _task_sort_key(p: Path) -> tuple:
+        import re as _re
+        m = _re.search('task_(\\d+)', p.stem)
+        return (int(m.group(1)) if m else float('inf'), p.stem)
 
-        def _task_sort_key(p: Path) -> tuple:
-            import re as _re
-            m = _re.search('task_(\\d+)', p.stem)
-            return (int(m.group(1)) if m else float('inf'), p.stem)
+    def _fm_category(p: Path) -> str | None:
+        import re as _re
+        try:
+            head = p.read_text(encoding='utf-8')[:2000]
+        except Exception:
+            return None
+        m = _re.search('(?m)^category:\\s*"?([^"\\n]+?)"?\\s*$', head)
+        return m.group(1).strip() if m else None
+
+    selected_categories: list[tuple[str, list[dict]]] = []
+    for category in categories:
         category_dir = TASKS_DIR / category
         if category_dir.is_dir():
             task_files = sorted(category_dir.glob('*task_*.md'), key=_task_sort_key)
         else:
-
-            def _fm_category(p: Path) -> str | None:
-                import re as _re
-                try:
-                    head = p.read_text(encoding='utf-8')[:2000]
-                except Exception:
-                    return None
-                m = _re.search('(?m)^category:\\s*"?([^"\\n]+?)"?\\s*$', head)
-                return m.group(1).strip() if m else None
             task_files = sorted([f for f in TASKS_DIR.glob('*task_*.md') if _fm_category(f) == category], key=_task_sort_key)
             if not task_files:
                 logger.error('Category directory not found and no flat tasks matched: %s', category_dir)
@@ -2049,6 +2066,11 @@ def main() -> None:
         if args.limit > 0:
             tasks = tasks[:args.limit]
             logger.info('Limiting to first %d tasks', args.limit)
+        selected_categories.append((category, tasks))
+    if not selected_categories:
+        parser.exit(1, f'No runnable tasks for category {args.category!r} (filter={args.task_filter!r})\n')
+    prepare_selected_tasks([task for (_, cat_tasks) in selected_categories for task in cat_tasks])
+    for (category, tasks) in selected_categories:
         if _env_flag('LONGEST_FIRST', default=True) and len(tasks) > 1:
             tasks.sort(key=lambda t: -int(t.get('timeout_seconds') or 0))
             _budgets = [int(t.get('timeout_seconds') or 0) for t in tasks]
