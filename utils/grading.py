@@ -130,6 +130,10 @@ def _attach_resource_metrics(summary: dict, model_name: str, repeat: int=1, *, e
     if not probe:
         probes = [(result.get('probe_usage') or {}).get('total') or {} for result in summary.get('results', [])]
         probe = {'total_input_tokens': sum(p.get('input_tokens', 0) for p in probes), 'total_output_tokens': sum(p.get('output_tokens', 0) for p in probes)}
+    if summary.get('probe_usage'):
+        # Compare probe prefill with edge action prefill, excluding routed cloud turns.
+        edge_input = action_tokens - edge_total.get('total_output_tokens', 0)
+        probe['input_vs_edge_ratio'] = round(probe['total_input_tokens'] / edge_input, 4) if edge_input else None
     probe_tokens = probe.get('total_input_tokens', 0) + probe.get('total_output_tokens', 0)
     edge_tokens = action_tokens + probe_tokens
     active_parameters = None
@@ -418,8 +422,6 @@ def print_summary(results: list[dict], category: str, output_dir: Path, model_na
             summary_data['usage'] = _edge_usage_as_total_usage(total_usage, summary_data['edge_usage'], model_name, total_tasks)
         summary_data['cloud_usage'] = total_cloud_usage
     if total_probe_usage:
-        _edge_in = total_usage.get('total_actual_input_tokens') or 0
-        total_probe_usage['input_vs_edge_ratio'] = round(total_probe_usage['total_input_tokens'] / _edge_in, 4) if _edge_in else None
         summary_data['probe_usage'] = total_probe_usage
     if not total_cloud_usage:
         has_routing = any((r.get('task_route') for r in results))
@@ -584,7 +586,11 @@ def _edge_component_split(total_usage: dict, total_cloud_usage: dict | None, mod
     if src in ('task_route', 'cloud_only_chat'):
         cloud_input = cu.get('total_raw_input_tokens', 0)
     elif _is_step_router_model(model_name):
-        cloud_input = _cloud_input_as_chat_usage(cu.get('total_prompt_tokens', 0), cu.get('total_cache_read_tokens', 0))
+        # Only remove a cache-write token from raw input if it was folded
+        # into raw input in the transcript. Separately recorded writes are
+        # already subtracted from the cache-write component below.
+        separate_writes = min(full['cache_write'], cu.get('total_cache_write_tokens', 0))
+        cloud_input = _cloud_raw_input(cu.get('total_prompt_tokens', 0), cu.get('total_cache_read_tokens', 0), separate_writes)
     else:
         return full
     return {'input': max(full['input'] - cloud_input, 0), 'cache_read': max(full['cache_read'] - cu.get('total_cache_read_tokens', 0), 0), 'cache_write': max(full['cache_write'] - cu.get('total_cache_write_tokens', 0), 0), 'output': max(full['output'] - cu.get('total_completion_tokens', 0), 0), 'request': max(full['request'] - cu.get('total_request_count', 0), 0)}
@@ -594,9 +600,6 @@ def _actual_input_tokens(raw_input: int, cache_read: int, cache_write: int=0) ->
 
 def _cloud_raw_input(prompt_tokens: int, cache_read: int, cache_write: int) -> int:
     return max(prompt_tokens - cache_read - cache_write, 0)
-
-def _cloud_input_as_chat_usage(prompt_tokens: int, cache_read: int) -> int:
-    return max(prompt_tokens - cache_read, 0)
 
 def _usage_note(include_cache_write: bool) -> str:
     if include_cache_write:
@@ -857,7 +860,7 @@ def print_avg_summary(per_run_results: list[list[dict]], category: str, output_d
 
         def _psum(role: str, field: str) -> int:
             return sum(((r['probe_usage'].get(role) or {}).get(field, 0) for r in _probe_tasks))
-        total_probe_usage = {'tasks_with_probe': len(_probe_tasks), 'repeat': repeat, 'judge': {'calls': _psum('judge', 'calls'), 'input_tokens': _psum('judge', 'input_tokens'), 'output_tokens': _psum('judge', 'output_tokens')}, 'total_calls': _psum('total', 'calls'), 'total_input_tokens': _psum('total', 'input_tokens'), 'total_output_tokens': _psum('total', 'output_tokens'), 'total_tokens': _psum('total', 'total_tokens'), 'input_vs_edge_ratio': round(_psum('total', 'input_tokens') / total_usage['total_actual_input_tokens'], 4) if total_usage['total_actual_input_tokens'] else None, '_note': '路由探针消耗的端侧 token,不含在 usage/edge_usage 里。数值为 repeat 轮总和'}
+        total_probe_usage = {'tasks_with_probe': len(_probe_tasks), 'repeat': repeat, 'judge': {'calls': _psum('judge', 'calls'), 'input_tokens': _psum('judge', 'input_tokens'), 'output_tokens': _psum('judge', 'output_tokens')}, 'total_calls': _psum('total', 'calls'), 'total_input_tokens': _psum('total', 'input_tokens'), 'total_output_tokens': _psum('total', 'output_tokens'), 'total_tokens': _psum('total', 'total_tokens'), '_note': '路由探针消耗的端侧 token,不含在 usage/edge_usage 里。数值为 repeat 轮总和'}
     total_usage['total_elapsed_time'] = round(sum((r.get('usage', {}).get('elapsed_time', 0.0) for r in all_flat)), 2)
     total_usage['wall_clock_time'] = round(wall_clock_time, 2)
     turns_list = [r.get('usage', {}).get('n_turns', r.get('usage', {}).get('request_count', 0)) for r in all_flat]
@@ -875,7 +878,6 @@ def print_avg_summary(per_run_results: list[list[dict]], category: str, output_d
     summary_data['repeat_overall_std'] = round(repeat_overall_std, 4)
     if total_probe_usage:
         summary_data['probe_usage'] = total_probe_usage
-        print(f"  路由探针(未计入 usage): {total_probe_usage['total_calls']} 次调用, 输入 {total_probe_usage['total_input_tokens']:,} tokens ({total_probe_usage['input_vs_edge_ratio']}× 端侧输入)")
     cloud_tasks = [r for r in all_flat if r.get('cloud_usage')]
     if cloud_tasks:
         total_cloud_prompt = sum((r['cloud_usage'].get('prompt_tokens', 0) for r in cloud_tasks))
@@ -979,6 +981,10 @@ def print_avg_summary(per_run_results: list[list[dict]], category: str, output_d
     summary_data = {'unified_metrics': unified_metrics, **summary_data}
     summary_data['unified_metrics']['performance'].update(pass_definition='all_runs_successful', pass_repeat=repeat)
     _attach_resource_metrics(summary_data, model_name, repeat, edge_model_name=edge_model_name, cloud_model_name=cloud_model_name, results=all_flat)
+    if total_probe_usage:
+        ratio = total_probe_usage['input_vs_edge_ratio']
+        ratio_label = f'{ratio}× 端侧输入' if ratio is not None else '无端侧执行输入'
+        print(f"  路由探针(未计入 usage): {total_probe_usage['total_calls']} 次调用, 输入 {total_probe_usage['total_input_tokens']:,} tokens ({ratio_label})")
     summary_path.write_text(json.dumps(summary_data, indent=2, ensure_ascii=False, default=str), encoding='utf-8')
     summary_header = {k: v for (k, v) in summary_data.items() if k != 'final_scores'}
     print(f"\n{'=' * 60}")

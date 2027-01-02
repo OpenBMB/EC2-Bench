@@ -264,3 +264,35 @@ def test_direct_transcript_accounting_keeps_complete_lines(tmp_path, monkeypatch
     assert cloud["calls"] == 1
     assert cloud["observed_cost_usd"] == pytest.approx(0.0002)
     assert cloud["cost_usd"] is None
+
+
+@pytest.mark.parametrize("writes,separate_writes", [(0, True), (80, True), (80, False)])
+def test_step_routed_cache_writes_are_subtracted_once(tmp_path, writes, separate_writes):
+    # An executor transcript can report cache creation separately from input,
+    # or leave it in input. The cloud audit counts it in the full prompt.
+    # Keep the edge action at 84 uncached input + 20 cached input + 13 output.
+    chat = TranscriptWriter(tmp_path / "chat.jsonl")
+    chat.write_assistant(text="Edge", usage=UsageStats(
+        prompt_tokens=104, cache_read_tokens=20, completion_tokens=13, total_tokens=117,
+    ))
+    cloud_usage = UsageStats(prompt_tokens=205, cache_read_tokens=44, cache_write_tokens=writes,
+                             completion_tokens=32, total_tokens=237)
+    chat.write_assistant(text="Cloud", usage=UsageStats(
+        prompt_tokens=205, cache_read_tokens=44, cache_write_tokens=writes if separate_writes else 0,
+        completion_tokens=32, total_tokens=237,
+    ))
+    audit = CloudAuditWriter(tmp_path / "cloud_assistant_audit.jsonl")
+    audit.write_request(request_id="one", model="cloud", messages=[{"role": "user", "content": "Go"}])
+    audit.write_result_ok(request_id="one", model="cloud", usage=cloud_usage, latency_ms=1, output="Cloud")
+    row = {"task_id": "fixture_task_28", "scores": {},
+           "usage": grading.extract_usage_from_jsonl(chat.path),
+           "cloud_usage": grading.extract_cloud_usage(tmp_path)}
+
+    grading.print_summary([row], "EC2Bench", tmp_path, "Qwen3.5-9B_step-router")
+    report, = tmp_path.glob("0_summary_*.json")
+    summary = json.loads(report.read_text(encoding="utf-8"))
+    assert summary["edge_usage"]["total_raw_input_tokens"] == 84
+    assert summary["edge_usage"]["action_tokens"] == 117
+    assert summary["unified_metrics"]["edge_usage"]["flops"] == 2 * 9_000_000_000 * 117
+    assert summary["cloud_usage"]["total_tokens"] == 237
+
