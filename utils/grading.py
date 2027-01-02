@@ -584,7 +584,11 @@ def _edge_component_split(total_usage: dict, total_cloud_usage: dict | None, mod
     if src in ('task_route', 'cloud_only_chat'):
         cloud_input = cu.get('total_raw_input_tokens', 0)
     elif _is_step_router_model(model_name):
-        cloud_input = _cloud_input_as_chat_usage(cu.get('total_prompt_tokens', 0), cu.get('total_cache_read_tokens', 0))
+        # Only remove a cache-write token from raw input if it was folded
+        # into raw input in the transcript. Separately recorded writes are
+        # already subtracted from the cache-write component below.
+        separate_writes = min(full['cache_write'], cu.get('total_cache_write_tokens', 0))
+        cloud_input = _cloud_raw_input(cu.get('total_prompt_tokens', 0), cu.get('total_cache_read_tokens', 0), separate_writes)
     else:
         return full
     return {'input': max(full['input'] - cloud_input, 0), 'cache_read': max(full['cache_read'] - cu.get('total_cache_read_tokens', 0), 0), 'cache_write': max(full['cache_write'] - cu.get('total_cache_write_tokens', 0), 0), 'output': max(full['output'] - cu.get('total_completion_tokens', 0), 0), 'request': max(full['request'] - cu.get('total_request_count', 0), 0)}
@@ -594,9 +598,6 @@ def _actual_input_tokens(raw_input: int, cache_read: int, cache_write: int=0) ->
 
 def _cloud_raw_input(prompt_tokens: int, cache_read: int, cache_write: int) -> int:
     return max(prompt_tokens - cache_read - cache_write, 0)
-
-def _cloud_input_as_chat_usage(prompt_tokens: int, cache_read: int) -> int:
-    return max(prompt_tokens - cache_read, 0)
 
 def _usage_note(include_cache_write: bool) -> str:
     if include_cache_write:
